@@ -27,8 +27,11 @@ Probado en:
   - Reconstruye el initramfs con `update-initramfs -u -k all`.
   - Activa `gpu-switcher-dgpu-poweroff.service`, que apaga la dGPU al arrancar mediante el puerto `0x50` de `apple_gmux`.
 - Perfil Radeon: elimina el bloqueo de módulos y reconstruye el initramfs.
-- Opción “Iniciar con el sistema” mediante autoarranque XDG.
-- Instalador desatendido para los componentes del sistema y del usuario.
+- Opción “Iniciar con el sistema” mediante autoarranque XDG (único mecanismo; el instalador respeta si lo desactivaste).
+- Detección automática de la dGPU AMD por sysfs, sin dirección PCI fija.
+- Confirmación en dos clics antes de reiniciar y estado pendiente ligado al arranque (`boot_id`).
+- Aviso y actualización de los componentes del sistema cuando el repo cambia; versión visible en el menú.
+- Instalador desatendido para los componentes del sistema y del usuario, y desinstalador con `--purge`.
 
 ## Requisitos
 
@@ -54,26 +57,28 @@ pkexec ./install.sh
 
 El instalador:
 
-1. Instala `/usr/local/libexec/gpu-switcher-helper` y `/usr/local/libexec/gpu-switcher-dgpu-off`.
-2. Instala la unidad `/etc/systemd/system/gpu-switcher-dgpu-poweroff.service`.
-3. Crea la regla polkit `/etc/polkit-1/rules.d/49-gpu-switcher.rules` para autorizar únicamente al helper.
-4. Crea el lanzador `~/.local/bin/gpu-switcher-tray` y el autoarranque `~/.config/autostart/gpu-switcher.desktop`.
-5. Activa el perfil inicial **Intel** y reconstruye el initramfs.
+1. Instala `/usr/local/libexec/gpu-switcher-helper`, `/usr/local/libexec/gpu-switcher-dgpu-off`, la unidad systemd, la regla polkit, la rotación de logs (`/etc/logrotate.d/gpu-switcher`) y la versión instalada (`/etc/gpu-switcher/version`).
+2. Crea el lanzador `~/.local/bin/gpu-switcher-tray` y el autoarranque XDG `~/.config/autostart/gpu-switcher.desktop`. Si el autoarranque ya estaba desactivado, lo deja desactivado. Si existe la unidad systemd de usuario antigua `gpu-switcher-tray.service`, la retira.
+3. En una instalación nueva activa el perfil inicial **Intel**; en una reinstalación conserva el perfil que ya estuviera configurado (y verifica que el initramfs coincida).
 
-Si el repositorio se clona en otra ruta, `install.sh` copia la app a `~/.local/share/gpu-switcher` antes de instalar. También se puede ejecutar con `sudo ./install.sh [usuario]` si se necesita indicar el usuario de escritorio explícitamente.
+Si el repositorio se clona en otra ruta, `install.sh` copia todo el árbol de la app (sin `.git` ni cachés) a `~/.local/share/gpu-switcher` antes de instalar. También se puede ejecutar con `sudo ./install.sh [usuario]` si se necesita indicar el usuario de escritorio explícitamente.
+
+Tras actualizar el repo con `git pull`, la app detecta que los componentes del sistema no coinciden y muestra **Instalar/actualizar componentes del sistema** en el menú; también se actualizan automáticamente al pulsar **Aplicar cambio**.
 
 ## Uso
 
 Al iniciar sesión aparece el icono de GPU Switcher en la bandeja. El menú permite:
 
-- Seleccionar **Intel** o **Radeon**.
-- Ver el estado actual de la Radeon.
-- Pulsar **Aplicar cambio (requiere reiniciar)**.
-- Reiniciar inmediatamente cuando haya un cambio pendiente.
-- Activar o desactivar **Iniciar con el sistema**.
-- Salir de la app.
+- Seleccionar **Intel** o **Radeon** (bloqueado mientras se aplica un cambio).
+- Ver el estado actual de la Radeon, el arranque configurado y, si hay cambio pendiente, el perfil que se aplicará al reiniciar.
+- Pulsar **Aplicar cambio (requiere reiniciar)**. Puede tardar varios minutos porque reconstruye el initramfs; si falla o caduca el tiempo, se muestra el error en el menú.
+- **Reiniciar ahora** cuando haya un cambio pendiente. Requiere un segundo clic de confirmación (caduca a los 15 s); si `systemctl reboot` falla, se muestra el error.
+- **Instalar/actualizar componentes del sistema** si el repo y lo instalado no coinciden (pide contraseña una vez).
+- Ver la versión de la app y la instalada en el sistema.
+- Activar o desactivar **Iniciar con el sistema**; la preferencia se conserva al reinstalar.
+- Salir de la app (también bloqueado mientras se aplica un cambio).
 
-El estado seleccionado se guarda en `~/.config/gpu-switcher/state.json`; el perfil activo del sistema está en `/etc/gpu-switcher/profile`.
+El estado seleccionado y el cambio pendiente se guardan en `~/.config/gpu-switcher/state.json`; el perfil configurado del sistema está en `/etc/gpu-switcher/profile`.
 
 ## Cómo funciona el apagado de la Radeon
 
@@ -103,33 +108,24 @@ journalctl -u gpu-switcher-dgpu-poweroff.service -b --no-pager
   sudo systemctl daemon-reload
   sudo systemctl restart gpu-switcher-dgpu-poweroff.service
   ```
-- Si falta el módulo `apple_gmux`, el script intenta cargarlo con `modprobe`; si no aparece `/sys/kernel/debug/apple_gmux`, el apagado no se realiza y se registra en el log.
+- Si falta el módulo `apple_gmux`, el script intenta cargarlo con `modprobe`; si no aparece `/sys/kernel/debug/apple_gmux`, el apagado no se realiza, se registra en el log y el servicio queda como `failed` (visible con `systemctl --failed`) para que el fallo no pase desapercibido.
+- El apagado solo se da por bueno cuando el espacio de configuración PCI de la dGPU devuelve `0xffffffff`. Si sigue respondiendo, también se registra como error.
 - Tras reiniciar, el log debe mostrar `dGPU powered off via apple_gmux`.
+- `/var/log/gpu-switcher.log` rota mensualmente vía logrotate (6 copias comprimidas).
 
 ## Desinstalación
 
+Usa el desinstalador incluido:
+
 ```bash
-systemctl --user disable --now gpu-switcher-tray.service 2>/dev/null || true
-rm -f ~/.config/autostart/gpu-switcher.desktop \
-      ~/.local/bin/gpu-switcher-tray
-rm -rf ~/.local/share/gpu-switcher ~/.config/gpu-switcher
-rm -f ~/.local/share/icons/Cutefish/apps/scalable/gpu-switcher.svg \
-      ~/.local/share/icons/Cutefish/apps/22/gpu-switcher.png \
-      ~/.local/share/icons/Cutefish/apps@2x/22/gpu-switcher.png \
-      ~/.local/share/icons/Cutefish/apps@3x/22/gpu-switcher.png
-rm -f ~/.local/share/icons/hicolor/*/apps/gpu-switcher.*
-sudo systemctl disable --now gpu-switcher-dgpu-poweroff.service
-sudo rm -f /etc/systemd/system/gpu-switcher-dgpu-poweroff.service \
-           /usr/local/libexec/gpu-switcher-helper \
-           /usr/local/libexec/gpu-switcher-dgpu-off \
-           /etc/polkit-1/rules.d/49-gpu-switcher.rules \
-           /etc/modprobe.d/zz-gpu-switcher.conf
-sudo rm -rf /etc/gpu-switcher
-sudo systemctl daemon-reload
-sudo update-initramfs -u -k all
+cd ~/.local/share/gpu-switcher
+sudo ./uninstall.sh            # conserva el código en ~/.local/share/gpu-switcher
+sudo ./uninstall.sh --purge    # elimina también la copia de la app
 ```
 
-Si clonaste el repositorio en `~/.local/share/gpu-switcher`, el `rm -rf` anterior también elimina esa copia; guarda antes cualquier cambio propio.
+`uninstall.sh` detiene la app de bandeja, elimina los componentes del sistema (helper, apagado de dGPU, unidad systemd, regla polkit, logrotate, log y configuración), quita el lanzador, autoarranque, iconos y estado del usuario, elimina el bloqueo de módulos y reconstruye el initramfs para que la Radeon vuelva a habilitarse en el siguiente reinicio. También puede indicarse el usuario explícitamente: `sudo ./uninstall.sh [--purge] <usuario>`.
+
+Si el repo estaba clonado en otra ruta, el `--purge` solo afecta a la copia instalada en `~/.local/share/gpu-switcher`; el clon original no se toca.
 
 ## Estructura del repositorio
 
@@ -138,9 +134,16 @@ gpu_switcher_tray.py                  App de bandeja (DBus StatusNotifierItem + 
 gpu-switcher-helper                   Helper root: perfiles, initramfs y polkit
 gpu-switcher-dgpu-off                 Apagado de la Radeon vía apple_gmux
 gpu-switcher-dgpu-poweroff.service    Unidad systemd del apagado
+gpu-switcher.logrotate                Rotación de /var/log/gpu-switcher.log
 install.sh                            Instalador completo (sistema + usuario)
+uninstall.sh                          Desinstalador (con --purge opcional)
 make_icons.py                         Generador de iconos
 icons/                                Iconos SVG/PNG para Cutefish/hicolor
+VERSION                               Versión actual (SemVer)
+CHANGELOG.md                          Historial de cambios
+LICENSE                               Licencia MIT
+tests/                                Pruebas unitarias y de scripts
+.github/workflows/ci.yml              Integración continua (pruebas + shellcheck)
 README.md                             Esta documentación
 ```
 
