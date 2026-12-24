@@ -4,6 +4,21 @@ Todos los cambios relevantes de GPU Switcher se documentan aquí.
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/)
 y el versionado usa [SemVer](https://semver.org/lang/es/).
 
+## [1.2.0] - 2026-12-24
+
+### Añadido
+- Desinstalador `uninstall.sh` con opción `--purge`.
+- Licencia MIT.
+- Detección dinámica de la dGPU AMD por sysfs en la app y en `gpu-switcher-dgpu-off`.
+- Comprobación de versión/componentes instalados y acción “Instalar/actualizar componentes del sistema” en el menú; se actualizan solos al aplicar un cambio.
+- Rotación de logs y versión instalada incluidas en `install.sh`.
+- Pruebas unitarias, `shellcheck` y workflow de CI.
+
+### Corregido
+- El autoarranque desactivado por el usuario se conserva al reinstalar; el instalador ya no sobrescribe esa preferencia.
+- Se retira la unidad systemd de usuario antigua para dejar un único mecanismo de arranque (XDG autostart).
+- El instalador copia todo el árbol del repo (sin `.git` ni cachés) y conserva el perfil existente en reinstalaciones.
+
 ## [1.1.0] - 2026-12-24
 
 ### Añadido
