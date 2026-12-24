@@ -45,8 +45,6 @@ VERSION_FILE = os.path.join(SCRIPT_DIR, "VERSION")
 
 AUTOSTART_FILE = os.path.expanduser("~/.config/autostart/gpu-switcher.desktop")
 TRAY_WRAPPER = os.path.expanduser("~/.local/bin/gpu-switcher-tray")
-USER_UNIT = "gpu-switcher-tray.service"
-USER_UNIT_LINK = os.path.expanduser("~/.config/systemd/user/default.target.wants/" + USER_UNIT)
 
 AUTOSTART_DESKTOP = """[Desktop Entry]
 Type=Application
