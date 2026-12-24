@@ -188,6 +188,7 @@ class GpuSwitcher(dbus.service.Object):
         self.applying = False
         self.last_error = ""
         self._last_summary = None
+        self.confirm_reboot_until = 0.0
         if not self.state.get("autostart_initialized"):
             try:
                 set_autostart(True)
@@ -370,9 +371,42 @@ class GpuSwitcher(dbus.service.Object):
 
         threading.Thread(target=work, daemon=True).start()
 
+    def reboot_confirming(self):
+        return time.time() <= self.confirm_reboot_until
+
+    def request_reboot(self):
+        """Reinicia solo tras un segundo clic de confirmación (15 s)."""
+        if self.applying:
+            return
+        if self.reboot_confirming():
+            self.confirm_reboot_until = 0.0
+            self.reboot_async()
+            return
+        self.confirm_reboot_until = time.time() + 15
+        self.refresh(force=True)
+
     def reboot_async(self):
-        threading.Thread(target=lambda: subprocess.Popen(["systemctl", "reboot"]),
-                         daemon=True).start()
+        def work():
+            rc = 1
+            msg = ""
+            try:
+                p = subprocess.run(["systemctl", "reboot"], stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, timeout=20)
+                rc = p.returncode
+                if rc != 0:
+                    lines = [l.strip() for l in ((p.stderr or "") + "\n" + (p.stdout or "")).splitlines() if l.strip()]
+                    msg = lines[-1] if lines else "systemctl reboot falló (código %d)" % rc
+            except Exception as e:
+                msg = str(e)
+
+            if rc != 0:
+                def done():
+                    self.last_error = "no se pudo reiniciar: " + msg
+                    self.refresh(force=True)
+                    return False
+                GLib.idle_add(done)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def on_click(self, item_id):
         if item_id == ID_INTEL:
@@ -386,7 +420,7 @@ class GpuSwitcher(dbus.service.Object):
             set_autostart(not autostart_enabled())
             self.refresh(force=True)
         elif item_id == ID_REBOOT:
-            self.reboot_async()
+            self.request_reboot()
         elif item_id == ID_QUIT:
             GLib.timeout_add(50, lambda: (loop.quit() or False))
 
@@ -504,8 +538,12 @@ class DbMenu(dbus.service.Object):
             "enabled": False,
             "visible": bool(err),
         }
+        if t.reboot_confirming():
+            reboot_label = "¿Seguro? Pulsá de nuevo para reiniciar ahora"
+        else:
+            reboot_label = "Reiniciar ahora para aplicar"
         p[ID_REBOOT] = {
-            "label": "Reiniciar ahora para aplicar",
+            "label": reboot_label,
             "type": "standard",
             "enabled": not t.applying,
             "visible": pending_reboot,
