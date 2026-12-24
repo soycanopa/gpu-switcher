@@ -90,9 +90,28 @@ DESKTOP
 chown "$USER_NAME:$USER_GROUP" "$AUTOSTART_FILE"
 chmod 0644 "$AUTOSTART_FILE"
 
+# El autoarranque se gestiona solo con XDG autostart. Si existe la unidad
+# systemd de usuario de versiones anteriores, se retira para no duplicar.
+LEGACY_USER_UNIT="$USER_HOME/.config/systemd/user/gpu-switcher-tray.service"
+LEGACY_USER_LINK="$USER_HOME/.config/systemd/user/default.target.wants/gpu-switcher-tray.service"
+if [ -e "$LEGACY_USER_UNIT" ] || [ -L "$LEGACY_USER_LINK" ]; then
+  echo "Eliminando unidad systemd de usuario antigua (se usa autoarranque XDG)..."
+  rm -f "$LEGACY_USER_UNIT" "$LEGACY_USER_LINK"
+fi
+
 systemctl daemon-reload || { echo "ERROR: fallo systemctl daemon-reload" >&2; exit 1; }
 systemctl enable gpu-switcher-dgpu-poweroff.service || { echo "ERROR: no se pudo habilitar el servicio de apagado" >&2; exit 1; }
 
-/usr/local/libexec/gpu-switcher-helper apply intel || { echo "ERROR: fallo al aplicar el perfil inicial" >&2; exit 1; }
-echo "OK instalado; usuario: $USER_NAME; perfil inicial: intel"
+CURRENT_PROFILE=""
+[ -r /etc/gpu-switcher/profile ] && CURRENT_PROFILE="$(cat /etc/gpu-switcher/profile 2>/dev/null || true)"
+case "$CURRENT_PROFILE" in
+  intel|radeon)
+    /usr/local/libexec/gpu-switcher-helper apply "$CURRENT_PROFILE" || { echo "ERROR: fallo al verificar el perfil existente" >&2; exit 1; }
+    echo "OK instalado; usuario: $USER_NAME; perfil preservado: $CURRENT_PROFILE"
+    ;;
+  *)
+    /usr/local/libexec/gpu-switcher-helper apply intel || { echo "ERROR: fallo al aplicar el perfil inicial" >&2; exit 1; }
+    echo "OK instalado; usuario: $USER_NAME; perfil inicial: intel"
+    ;;
+esac
 echo "Lanza la app con: $USER_HOME/.local/bin/gpu-switcher-tray &"
