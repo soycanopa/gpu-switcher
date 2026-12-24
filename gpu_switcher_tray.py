@@ -13,10 +13,18 @@ import signal
 import subprocess
 import threading
 
-import dbus
-import dbus.service
-import dbus.mainloop.glib
-from gi.repository import GLib
+try:
+    import dbus
+    import dbus.service
+    import dbus.mainloop.glib
+    from gi.repository import GLib
+except ImportError as exc:
+    sys.stderr.write(
+        "GPU Switcher: faltan dependencias de Python (%s).\n"
+        "Instálalas con: sudo apt install python3-dbus python3-gi gir1.2-glib-2.0\n"
+        % exc
+    )
+    sys.exit(1)
 
 STATE_DIR = os.path.expanduser("~/.config/gpu-switcher")
 STATE_FILE = os.path.join(STATE_DIR, "state.json")

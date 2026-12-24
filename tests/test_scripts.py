@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -38,6 +39,20 @@ class ScriptTests(unittest.TestCase):
                 r = subprocess.run([sys.executable, "-m", "py_compile", os.path.join(ROOT, name)],
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_missing_python_dependency_message(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "dbus.py"), "w") as f:
+                f.write("raise ImportError('dependencia simulada')\n")
+            env = os.environ.copy()
+            env["PYTHONPATH"] = d + os.pathsep + env.get("PYTHONPATH", "")
+            r = subprocess.run([sys.executable, os.path.join(ROOT, "gpu_switcher_tray.py")],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                               env=env, timeout=20)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("faltan dependencias de Python", r.stderr)
+        self.assertIn("python3-dbus", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
 
     def test_state_icons_exist(self):
         for name in ("gpu-switcher", "gpu-switcher-intel", "gpu-switcher-radeon",
