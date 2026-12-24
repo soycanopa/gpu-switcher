@@ -1,7 +1,7 @@
 #!/bin/bash
 # Instalador de GPU Switcher.
 # Uso: sudo ./install.sh [usuario]   o   pkexec ./install.sh
-set -u
+set -uo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 
