@@ -9,6 +9,7 @@ import os
 import sys
 import json
 import time
+import signal
 import subprocess
 import threading
 
@@ -486,16 +487,34 @@ class GpuSwitcher(dbus.service.Object):
                 GLib.timeout_add(50, lambda: (loop.quit() or False))
 
 
-def run_pkexec(argv):
-    """Run a command through pkexec and record the last error line."""
+def run_pkexec(argv, timeout=1800):
+    """Run a command through pkexec and record the last error line.
+
+    Uses its own process group so a timeout also stops update-initramfs
+    instead of leaving the privileged helper running in the background.
+    """
     last = ""
     rc = 1
     try:
-        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           text=True, timeout=600)
-        rc = p.returncode
-        if rc != 0:
-            lines = [l.strip() for l in ((p.stderr or "") + "\n" + (p.stdout or "")).splitlines() if l.strip()]
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, start_new_session=True)
+        try:
+            out, err = p.communicate(timeout=timeout)
+            rc = p.returncode
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+                out, err = p.communicate(timeout=5)
+            except Exception:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except Exception:
+                    pass
+                out, err = p.communicate()
+            rc = 124
+            last = "tiempo de espera agotado; puede que update-initramfs siga en segundo plano"
+        if rc != 0 and not last:
+            lines = [l.strip() for l in ((err or "") + "\n" + (out or "")).splitlines() if l.strip()]
             if lines:
                 last = lines[-1]
             if last.startswith("ERROR:"):
@@ -588,7 +607,7 @@ class DbMenu(dbus.service.Object):
         }
         p[ID_SEP2] = {"type": "separator", "visible": True}
         if t.applying:
-            apply_label = "Aplicando…"
+            apply_label = "Aplicando… (puede tardar varios minutos)"
         elif sel != act:
             apply_label = "Aplicar cambio (requiere reiniciar)"
         else:
