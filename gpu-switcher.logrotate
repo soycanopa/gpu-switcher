@@ -1,0 +1,9 @@
+/var/log/gpu-switcher.log {
+    monthly
+    rotate 6
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}
