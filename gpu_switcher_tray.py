@@ -34,6 +34,9 @@ BOOT_ID_FILE = "/proc/sys/kernel/random/boot_id"
 
 INSTANCE_NAME = "io.github.soycanopa.GpuSwitcher"
 ICON_NAME = "gpu-switcher"
+ICON_INTEL = "gpu-switcher-intel"
+ICON_RADEON = "gpu-switcher-radeon"
+ICON_PENDING = "gpu-switcher-pending"
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ICONS_SRC = os.path.join(SCRIPT_DIR, "icons")
@@ -174,6 +177,20 @@ def save_state(state):
     os.replace(tmp, STATE_FILE)
 
 
+def send_notification(summary, body, urgency=1):
+    """Muestra una notificación de escritorio; si no hay servidor, no falla."""
+    try:
+        bus = dbus.SessionBus()
+        obj = bus.get_object("org.freedesktop.Notifications", "/org/freedesktop/Notifications")
+        obj.Notify("GPU Switcher", dbus.UInt32(0), ICON_NAME, summary, body,
+                   dbus.Array([], signature="s"),
+                   dbus.Dictionary({"urgency": dbus.Byte(urgency)}, signature="sv"),
+                   dbus.Int32(-1),
+                   dbus_interface="org.freedesktop.Notifications")
+    except Exception:
+        pass
+
+
 def ensure_icons():
     """Copy the bundled white icon into the user's icon theme overlay.
 
@@ -259,6 +276,7 @@ class GpuSwitcher(dbus.service.Object):
         self._last_summary = None
         self.confirm_reboot_until = 0.0
         self.needs_install = system_needs_install()
+        self._last_icon = None
         if not self.state.get("autostart_initialized"):
             try:
                 set_autostart(True)
@@ -338,6 +356,11 @@ class GpuSwitcher(dbus.service.Object):
             return "Cambio sin aplicar"
         return profile_label(act)
 
+    def icon_name(self):
+        if self.applying or self.reboot_pending():
+            return ICON_PENDING
+        return ICON_INTEL if active_profile() == "intel" else ICON_RADEON
+
     # ---------- SNI properties ----------
     def props(self):
         return {
@@ -346,7 +369,7 @@ class GpuSwitcher(dbus.service.Object):
             "Title": dbus.String("GPU Switcher"),
             "Status": dbus.String("Active"),
             "WindowId": dbus.Int32(0),
-            "IconName": dbus.String(ICON_NAME),
+            "IconName": dbus.String(self.icon_name()),
             "IconPixmap": dbus.Array([], signature="(iiay)"),
             "OverlayIconName": dbus.String(""),
             "OverlayIconPixmap": dbus.Array([], signature="(iiay)"),
@@ -428,9 +451,19 @@ class GpuSwitcher(dbus.service.Object):
     def refresh(self, force=False):
         self.needs_install = system_needs_install()
         summary = self.status_summary()
+        icon = self.icon_name()
+        changed = []
         if force or summary != self._last_summary:
             self._last_summary = summary
-            self.emit_props_changed(["ToolTip"])
+            changed.append("ToolTip")
+        if icon != self._last_icon:
+            if self._last_icon is not None:
+                changed.append("IconName")
+                self.NewIcon()
+            self._last_icon = icon
+        if changed:
+            self.emit_props_changed(changed)
+        if "ToolTip" in changed:
             self.NewToolTip()
         if menu is not None:
             menu.refresh_if_changed(force=force)
@@ -474,6 +507,16 @@ class GpuSwitcher(dbus.service.Object):
                         self.state.pop("applied_at", None)
                         self.confirm_reboot_until = 0.0
                         self._save()
+                        send_notification(
+                            "Cambio aplicado",
+                            "Reiniciá el equipo para arrancar con %s." % profile_label(profile),
+                        )
+                    else:
+                        send_notification(
+                            "GPU Switcher actualizado",
+                            "Componentes del sistema actualizados a la versión %s."
+                            % (read_version(VERSION_FILE) or "?"),
+                        )
                     self.last_error = ""
                 else:
                     msg = HELPER_LAST_ERROR[0]
@@ -485,6 +528,7 @@ class GpuSwitcher(dbus.service.Object):
                         else:
                             msg = "falló la operación (código %d)" % r
                     self.last_error = msg
+                    send_notification("GPU Switcher: error", msg, urgency=2)
                 self.refresh(force=True)
                 return False
             GLib.idle_add(done)
@@ -504,6 +548,10 @@ class GpuSwitcher(dbus.service.Object):
             return
         self.confirm_reboot_until = time.time() + 15
         self.refresh(force=True)
+        send_notification(
+            "Confirmar reinicio",
+            "Abrí el menú y pulsá de nuevo 'Reiniciar ahora' en los próximos 15 segundos.",
+        )
 
     def reboot_async(self):
         def work():
@@ -522,6 +570,7 @@ class GpuSwitcher(dbus.service.Object):
             if rc != 0:
                 def done():
                     self.last_error = "no se pudo reiniciar: " + msg
+                    send_notification("GPU Switcher: error", self.last_error, urgency=2)
                     self.refresh(force=True)
                     return False
                 GLib.idle_add(done)

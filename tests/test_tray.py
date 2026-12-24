@@ -22,6 +22,7 @@ def make_tray(state=None):
     obj._last_summary = None
     obj.confirm_reboot_until = 0.0
     obj.needs_install = False
+    obj._last_icon = None
     return obj
 
 
@@ -134,23 +135,41 @@ class RebootConfirmationTests(unittest.TestCase):
     def test_request_reboot_needs_two_clicks(self):
         obj = make_tray()
         with mock.patch.object(obj, "refresh") as refresh, \
-             mock.patch.object(obj, "reboot_async") as reboot:
+             mock.patch.object(obj, "reboot_async") as reboot, \
+             mock.patch.object(tray, "send_notification") as notify:
             obj.request_reboot()
             reboot.assert_not_called()
             self.assertTrue(obj.reboot_confirming())
             refresh.assert_called_once_with(force=True)
+            notify.assert_called_once()
             obj.request_reboot()
             reboot.assert_called_once()
             self.assertFalse(obj.reboot_confirming())
 
     def test_confirm_expires(self):
         obj = make_tray()
-        with mock.patch.object(obj, "refresh"), mock.patch.object(obj, "reboot_async") as reboot:
+        with mock.patch.object(obj, "refresh"), mock.patch.object(obj, "reboot_async") as reboot, \
+             mock.patch.object(tray, "send_notification"):
             obj.request_reboot()
             obj.confirm_reboot_until = 0.0
             obj.request_reboot()
             reboot.assert_not_called()
             self.assertTrue(obj.reboot_confirming())
+
+
+class IconStateTests(unittest.TestCase):
+    def test_icon_name_by_state(self):
+        obj = make_tray()
+        with mock.patch.object(tray, "active_profile", return_value="intel"), \
+             mock.patch.object(tray, "current_boot_id", return_value="boot-a"):
+            self.assertEqual(obj.icon_name(), tray.ICON_INTEL)
+            with mock.patch.object(tray, "active_profile", return_value="radeon"):
+                self.assertEqual(obj.icon_name(), tray.ICON_RADEON)
+            obj.state["pending"] = {"profile": "intel", "boot_id": "boot-a", "requested_at": 1}
+            self.assertEqual(obj.icon_name(), tray.ICON_PENDING)
+            obj.state["pending"] = None
+            obj.applying = True
+            self.assertEqual(obj.icon_name(), tray.ICON_PENDING)
 
 
 class MenuTests(unittest.TestCase):

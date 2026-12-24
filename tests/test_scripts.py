@@ -39,6 +39,16 @@ class ScriptTests(unittest.TestCase):
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_state_icons_exist(self):
+        for name in ("gpu-switcher", "gpu-switcher-intel", "gpu-switcher-radeon",
+                     "gpu-switcher-pending"):
+            for rel in ("Cutefish/apps/scalable/%s.svg" % name,
+                        "Cutefish/apps/22/%s.png" % name,
+                        "hicolor/scalable/apps/%s.svg" % name,
+                        "hicolor/48x48/apps/%s.png" % name):
+                with self.subTest(icon=rel):
+                    self.assertTrue(os.path.isfile(os.path.join(ROOT, "icons", rel)), rel)
+
     def test_version_matches_changelog(self):
         with open(os.path.join(ROOT, "VERSION")) as f:
             version = f.read().strip()
