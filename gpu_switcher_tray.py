@@ -378,9 +378,12 @@ class GpuSwitcher(dbus.service.Object):
             menu.refresh_if_changed(force=force)
 
     def select(self, profile):
+        if self.applying:
+            return
         if self.selected() != profile:
             self.state["selected"] = profile
             self.last_error = ""
+            self.confirm_reboot_until = 0.0
             self._save()
             self.refresh()
 
@@ -479,7 +482,8 @@ class GpuSwitcher(dbus.service.Object):
         elif item_id == ID_REBOOT:
             self.request_reboot()
         elif item_id == ID_QUIT:
-            GLib.timeout_add(50, lambda: (loop.quit() or False))
+            if not self.applying:
+                GLib.timeout_add(50, lambda: (loop.quit() or False))
 
 
 def run_pkexec(argv):
@@ -627,7 +631,7 @@ class DbMenu(dbus.service.Object):
         p[ID_QUIT] = {
             "label": "Salir",
             "type": "standard",
-            "enabled": True,
+            "enabled": not t.applying,
             "visible": True,
         }
         return p
