@@ -52,6 +52,13 @@ X-GNOME-Autostart-enabled=true
 Categories=Utility;System;
 """ % (TRAY_WRAPPER, ICON_NAME)
 
+# Preferencia explícita de autoarranque desactivado: el instalador la respeta
+# en reinstalaciones en lugar de volver a activarlo.
+AUTOSTART_DESKTOP_DISABLED = AUTOSTART_DESKTOP.replace(
+    "X-GNOME-Autostart-enabled=true",
+    "X-GNOME-Autostart-enabled=false\nHidden=true",
+)
+
 # menu ids
 (ID_INTEL, ID_RADEON, ID_SEP1, ID_NOW, ID_BOOT, ID_PENDING, ID_SEP2,
  ID_APPLY, ID_ERROR, ID_REBOOT, ID_SEP3, ID_QUIT,
@@ -170,17 +177,11 @@ def autostart_enabled():
 
 def set_autostart(enabled):
     """Enable/disable starting with the session. No root needed."""
-    if enabled:
-        os.makedirs(os.path.dirname(AUTOSTART_FILE), exist_ok=True)
-        tmp = AUTOSTART_FILE + ".tmp"
-        with open(tmp, "w") as f:
-            f.write(AUTOSTART_DESKTOP)
-        os.replace(tmp, AUTOSTART_FILE)
-    else:
-        try:
-            os.remove(AUTOSTART_FILE)
-        except OSError:
-            pass
+    os.makedirs(os.path.dirname(AUTOSTART_FILE), exist_ok=True)
+    tmp = AUTOSTART_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(AUTOSTART_DESKTOP if enabled else AUTOSTART_DESKTOP_DISABLED)
+    os.replace(tmp, AUTOSTART_FILE)
 
 
 def to_variant(v):

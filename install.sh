@@ -66,7 +66,16 @@ LAUNCHER
 chown "$USER_NAME:$USER_GROUP" "$USER_HOME/.local/bin/gpu-switcher-tray"
 chmod 0755 "$USER_HOME/.local/bin/gpu-switcher-tray"
 
-cat > "$USER_HOME/.config/autostart/gpu-switcher.desktop" <<DESKTOP
+# Preservar la preferencia del usuario: solo se activa en una instalación
+# nueva (sin archivo previo) o si ya estaba activo.
+AUTOSTART_FILE="$USER_HOME/.config/autostart/gpu-switcher.desktop"
+AUTOSTART_ENABLED_LINE="X-GNOME-Autostart-enabled=true"
+if [ -f "$AUTOSTART_FILE" ] && grep -qE '^(Hidden=true|X-GNOME-Autostart-enabled=false)' "$AUTOSTART_FILE"; then
+  echo "Respetando autoarranque desactivado por el usuario."
+  AUTOSTART_ENABLED_LINE=$(printf 'X-GNOME-Autostart-enabled=false\nHidden=true')
+fi
+
+cat > "$AUTOSTART_FILE" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=GPU Switcher
@@ -75,11 +84,11 @@ Comment=Icono en la barra para elegir la GPU de arranque (Intel / Radeon)
 Exec=$USER_HOME/.local/bin/gpu-switcher-tray
 Icon=gpu-switcher
 Terminal=false
-X-GNOME-Autostart-enabled=true
+$AUTOSTART_ENABLED_LINE
 Categories=Utility;System;
 DESKTOP
-chown "$USER_NAME:$USER_GROUP" "$USER_HOME/.config/autostart/gpu-switcher.desktop"
-chmod 0644 "$USER_HOME/.config/autostart/gpu-switcher.desktop"
+chown "$USER_NAME:$USER_GROUP" "$AUTOSTART_FILE"
+chmod 0644 "$AUTOSTART_FILE"
 
 systemctl daemon-reload || { echo "ERROR: fallo systemctl daemon-reload" >&2; exit 1; }
 systemctl enable gpu-switcher-dgpu-poweroff.service || { echo "ERROR: no se pudo habilitar el servicio de apagado" >&2; exit 1; }
