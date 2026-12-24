@@ -71,6 +71,8 @@ class ProfileAndDgpuTests(unittest.TestCase):
                 os.makedirs(os.path.join(d, "gpu", "power"))
                 write(os.path.join(d, "gpu", "power", "runtime_status"), "active\n")
                 self.assertEqual(obj.dgpu_status(), "encendida")
+                write(os.path.join(d, "gpu", "power", "runtime_status"), "suspended\n")
+                self.assertEqual(obj.dgpu_status(), "suspendida (sin uso)")
 
 
 class PendingStateTests(unittest.TestCase):
@@ -210,6 +212,25 @@ class MenuTests(unittest.TestCase):
             self.assertFalse(self.menu_props(obj)[tray.ID_UPDATE]["visible"])
             obj.needs_install = True
             self.assertTrue(self.menu_props(obj)[tray.ID_UPDATE]["visible"])
+
+    def test_log_item_present(self):
+        obj = make_tray()
+        with mock.patch.object(tray, "active_profile", return_value="intel"):
+            p = self.menu_props(obj)
+        self.assertTrue(p[tray.ID_LOG]["visible"])
+        self.assertTrue(p[tray.ID_LOG]["enabled"])
+
+    def test_open_log_missing_reports_error(self):
+        obj = make_tray()
+        with tempfile.TemporaryDirectory() as d:
+            missing = os.path.join(d, "no-existe.log")
+            with mock.patch.object(tray, "LOG_FILE", missing), \
+                 mock.patch.object(obj, "refresh") as refresh, \
+                 mock.patch.object(tray, "send_notification") as notify:
+                obj.open_log()
+        self.assertTrue(obj.last_error.startswith("todavía no hay registro"))
+        notify.assert_called_once()
+        refresh.assert_called_once_with(force=True)
 
     def test_version_label(self):
         obj = make_tray()

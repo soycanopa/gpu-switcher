@@ -27,6 +27,7 @@ SERVICE_UNIT = "/etc/systemd/system/gpu-switcher-dgpu-poweroff.service"
 POLKIT_RULE = "/etc/polkit-1/rules.d/49-gpu-switcher.rules"
 LOGROTATE_FILE = "/etc/logrotate.d/gpu-switcher"
 SYS_VERSION_FILE = "/etc/gpu-switcher/version"
+LOG_FILE = "/var/log/gpu-switcher.log"
 INSTALLER = os.path.expanduser("~/.local/share/gpu-switcher/install.sh")
 
 DGPU_PCI_FALLBACK = "/sys/bus/pci/devices/0000:01:00.0"
@@ -72,7 +73,7 @@ AUTOSTART_DESKTOP_DISABLED = AUTOSTART_DESKTOP.replace(
 (ID_INTEL, ID_RADEON, ID_SEP1, ID_NOW, ID_BOOT, ID_PENDING, ID_SEP2,
  ID_APPLY, ID_ERROR, ID_REBOOT, ID_SEP3, ID_QUIT,
  ID_AUTOSTART, ID_SEP4) = range(10, 24)
-(ID_UPDATE, ID_VERSION) = range(24, 26)
+(ID_UPDATE, ID_VERSION, ID_LOG) = range(24, 27)
 
 HELPER_LAST_ERROR = [""]
 
@@ -343,7 +344,7 @@ class GpuSwitcher(dbus.service.Object):
         if st == "active":
             return "encendida"
         if st == "suspended":
-            return "suspendida (apagada)"
+            return "suspendida (sin uso)"
         return st
 
     def status_summary(self):
@@ -535,6 +536,28 @@ class GpuSwitcher(dbus.service.Object):
 
         threading.Thread(target=work, daemon=True).start()
 
+    def open_log(self):
+        if not os.path.exists(LOG_FILE):
+            msg = "todavía no hay registro (%s no existe)" % LOG_FILE
+            self.last_error = msg
+            send_notification("GPU Switcher", msg)
+            self.refresh(force=True)
+            return
+        if not os.access(LOG_FILE, os.R_OK):
+            msg = "sin permiso para leer %s" % LOG_FILE
+            self.last_error = msg
+            send_notification("GPU Switcher: error", msg, urgency=2)
+            self.refresh(force=True)
+            return
+        try:
+            subprocess.Popen(["xdg-open", LOG_FILE], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        except Exception as e:
+            msg = "no se pudo abrir el registro: %s" % e
+            self.last_error = msg
+            send_notification("GPU Switcher: error", msg, urgency=2)
+            self.refresh(force=True)
+
     def reboot_confirming(self):
         return time.time() <= self.confirm_reboot_until
 
@@ -591,6 +614,8 @@ class GpuSwitcher(dbus.service.Object):
         elif item_id == ID_AUTOSTART:
             set_autostart(not autostart_enabled())
             self.refresh(force=True)
+        elif item_id == ID_LOG:
+            self.open_log()
         elif item_id == ID_REBOOT:
             self.request_reboot()
         elif item_id == ID_QUIT:
@@ -753,6 +778,12 @@ class DbMenu(dbus.service.Object):
             "enabled": not t.applying,
             "visible": bool(getattr(t, "needs_install", False)),
         }
+        p[ID_LOG] = {
+            "label": "Ver registro (log)",
+            "type": "standard",
+            "enabled": True,
+            "visible": True,
+        }
         repo_ver = read_version(VERSION_FILE) or "?"
         sys_ver = read_version(SYS_VERSION_FILE) or "no instalada"
         if sys_ver == repo_ver:
@@ -802,7 +833,7 @@ class DbMenu(dbus.service.Object):
             ids.append(ID_UPDATE)
         if p[ID_REBOOT]["visible"]:
             ids += [ID_REBOOT, ID_SEP3]
-        ids += [ID_AUTOSTART, ID_VERSION, ID_SEP4, ID_QUIT]
+        ids += [ID_AUTOSTART, ID_LOG, ID_VERSION, ID_SEP4, ID_QUIT]
         kids = [node(i) for i in ids]
         return dbus.Struct((dbus.Int32(0), dbus.Dictionary({}, signature="sv"),
                             dbus.Array(kids, signature="v")), signature="ia{sv}av")
