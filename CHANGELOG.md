@@ -4,6 +4,18 @@ Todos los cambios relevantes de GPU Switcher se documentan aquí.
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/)
 y el versionado usa [SemVer](https://semver.org/lang/es/).
 
+## [1.3.0] - 2026-12-24
+
+### Añadido
+- Iconos de estado: `gpu-switcher-intel` (verde), `gpu-switcher-radeon` (naranja) y `gpu-switcher-pending` (azul) generados también por `make_icons.py`.
+- El icono de la bandeja cambia dinámicamente según el perfil activo, un cambio pendiente o una aplicación en curso.
+- Notificaciones de escritorio al aplicar/actualizar, al producirse errores y al pedir confirmación de reinicio.
+- Opción **Ver registro (log)** en el menú para abrir `/var/log/gpu-switcher.log`.
+- Mensaje claro en lugar de traceback si faltan `python3-dbus` o `python3-gi`.
+
+### Cambiado
+- El estado de la Radeon distingue “suspendida (sin uso)” de “sin driver (apagada)” y de “no detectada”.
+
 ## [1.2.1] - 2026-12-24
 
 ### Corregido
