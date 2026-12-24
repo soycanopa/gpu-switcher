@@ -19,7 +19,8 @@ Probado en:
 
 ## Características
 
-- Icono en la bandeja con el estado actual de la Radeon y del perfil configurado.
+- Icono en la bandeja con el estado actual de la Radeon y del perfil configurado; el icono cambia de color según el estado (verde Intel, naranja Radeon, azul cambio pendiente/aplicando).
+- Notificaciones de escritorio al aplicar un cambio, al fallar una operación y al pedir confirmación de reinicio.
 - Cambio entre perfiles y aviso de “reiniciar para aplicar”.
 - Helper privilegiado ejecutado mediante `pkexec`; la app de usuario nunca se ejecuta como root.
 - Perfil Intel:
@@ -74,9 +75,12 @@ Al iniciar sesión aparece el icono de GPU Switcher en la bandeja. El menú perm
 - Pulsar **Aplicar cambio (requiere reiniciar)**. Puede tardar varios minutos porque reconstruye el initramfs; si falla o caduca el tiempo, se muestra el error en el menú.
 - **Reiniciar ahora** cuando haya un cambio pendiente. Requiere un segundo clic de confirmación (caduca a los 15 s); si `systemctl reboot` falla, se muestra el error.
 - **Instalar/actualizar componentes del sistema** si el repo y lo instalado no coinciden (pide contraseña una vez).
+- **Ver registro (log)** para abrir `/var/log/gpu-switcher.log` con la aplicación predeterminada; si el archivo no existe o no se puede leer, se avisa mediante notificación y en el menú.
 - Ver la versión de la app y la instalada en el sistema.
 - Activar o desactivar **Iniciar con el sistema**; la preferencia se conserva al reinstalar.
 - Salir de la app (también bloqueado mientras se aplica un cambio).
+
+Si faltan las dependencias de Python (`python3-dbus` o `python3-gi`), la app muestra un mensaje claro con el comando `apt install` necesario en lugar de un traceback.
 
 El estado seleccionado y el cambio pendiente se guardan en `~/.config/gpu-switcher/state.json`; el perfil configurado del sistema está en `/etc/gpu-switcher/profile`.
 
@@ -111,7 +115,8 @@ journalctl -u gpu-switcher-dgpu-poweroff.service -b --no-pager
 - Si falta el módulo `apple_gmux`, el script intenta cargarlo con `modprobe`; si no aparece `/sys/kernel/debug/apple_gmux`, el apagado no se realiza, se registra en el log y el servicio queda como `failed` (visible con `systemctl --failed`) para que el fallo no pase desapercibido.
 - El apagado solo se da por bueno cuando el espacio de configuración PCI de la dGPU devuelve `0xffffffff`. Si sigue respondiendo, también se registra como error.
 - Tras reiniciar, el log debe mostrar `dGPU powered off via apple_gmux`.
-- `/var/log/gpu-switcher.log` rota mensualmente vía logrotate (6 copias comprimidas).
+- `/var/log/gpu-switcher.log` rota mensualmente vía logrotate (6 copias comprimidas). También puedes abrirlo desde el menú con **Ver registro (log)**.
+- El estado “Radeon ahora” distingue `encendida`, `suspendida (sin uso)`, `sin driver (apagada)` y `no detectada`; “suspendida (sin uso)” es suspensión runtime y no implica apagado por gmux.
 
 ## Desinstalación
 
