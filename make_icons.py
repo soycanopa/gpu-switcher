@@ -17,15 +17,38 @@ OUT = os.path.join(HERE, "icons")
 
 COLOR = (255, 255, 255)  # white
 
-SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22">
+# Variantes por estado: sufijo del nombre de icono -> color RGB (None = base).
+BADGES = {
+    "": None,
+    "-intel": (48, 209, 88),      # #30d158 verde
+    "-radeon": (255, 159, 10),    # #ff9f0a naranja
+    "-pending": (10, 132, 255),   # #0a84ff azul
+}
+BADGE_HEX = {
+    "-intel": "#30d158",
+    "-radeon": "#ff9f0a",
+    "-pending": "#0a84ff",
+}
+BADGE_CX, BADGE_CY, BADGE_R = 18.3, 4.1, 2.5
+
+BASE_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22">
   <g fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
     <rect x="1.9" y="3.2" width="18.2" height="12.2" rx="2.4"/>
     <path d="M11 15.4v3.2M7.4 18.6h7.2"/>
     <path d="M13.06 6.97a2.9 2.9 0 1 1-4.12 0"/>
     <path d="M11 5.5v4.1"/>
-  </g>
+  </g>%s
 </svg>
 """
+
+
+def icon_svg(suffix):
+    color = BADGE_HEX.get(suffix)
+    badge = ""
+    if color:
+        badge = ('\n  <circle cx="%.1f" cy="%.1f" r="%.1f" fill="%s"/>'
+                 % (BADGE_CX, BADGE_CY, BADGE_R, color))
+    return BASE_SVG % badge
 
 # --- geometry (same shapes as the SVG, in a 22x22 box) -----------------------
 SW = 1.6  # stroke width
@@ -86,24 +109,46 @@ def inside(px, py):
     return False
 
 
-def render(size, ss=8):
-    """Render RGBA bytes (size x size) of the white icon, supersampled."""
+def inside_badge(px, py):
+    return _len(px - BADGE_CX, py - BADGE_CY) <= BADGE_R
+
+
+def render(size, ss=8, badge=None):
+    """Render RGBA bytes (size x size) of the icon, supersampled.
+
+    Si badge es una tupla RGB, dibuja el punto de estado encima del icono base.
+    """
     out = bytearray()
     n = ss * ss
-    inv = 1.0 / (size * 22.0)  # pixel-space step in viewBox units
     step = 22.0 / size
+    br, bg, bb = badge if badge else (255, 255, 255)
     for y in range(size):
         out.append(0)  # PNG filter type 0
         for x in range(size):
             hit = 0
+            rsum = gsum = bsum = 0
             for sy in range(ss):
                 py = (y + (sy + 0.5) / ss) * step
                 for sx in range(ss):
                     px = (x + (sx + 0.5) / ss) * step
-                    if inside(px, py):
+                    if badge is not None and inside_badge(px, py):
                         hit += 1
+                        rsum += br
+                        gsum += bg
+                        bsum += bb
+                    elif inside(px, py):
+                        hit += 1
+                        rsum += 255
+                        gsum += 255
+                        bsum += 255
             a = int(round(255.0 * hit / n))
-            out += bytes((COLOR[0], COLOR[1], COLOR[2], a))
+            if badge is None:
+                out += bytes((COLOR[0], COLOR[1], COLOR[2], a))
+            elif hit:
+                out += bytes((int(round(rsum / hit)), int(round(gsum / hit)),
+                              int(round(bsum / hit)), a))
+            else:
+                out += b"\x00\x00\x00\x00"
     return bytes(out)
 
 
@@ -128,23 +173,30 @@ def write_text(path, text):
 
 def main():
     cache = {}
-    def png(size):
-        if size not in cache:
-            cache[size] = render(size)
-        return cache[size]
 
-    # Cutefish theme overlay (used by the compositor/tray)
-    write_text(os.path.join(OUT, "Cutefish/apps/scalable/gpu-switcher.svg"), SVG)
-    write_png(os.path.join(OUT, "Cutefish/apps/22/gpu-switcher.png"), 22, png(22))
-    write_png(os.path.join(OUT, "Cutefish/apps@2x/22/gpu-switcher.png"), 44, png(44))
-    write_png(os.path.join(OUT, "Cutefish/apps@3x/22/gpu-switcher.png"), 66, png(66))
+    def png(size, badge):
+        key = (size, badge)
+        if key not in cache:
+            cache[key] = render(size, badge=badge)
+        return cache[key]
 
-    # hicolor fallback (and for the app launcher / menus)
-    write_text(os.path.join(OUT, "hicolor/scalable/apps/gpu-switcher.svg"), SVG)
-    for s in (22, 24, 32, 48, 64):
-        write_png(os.path.join(OUT, "hicolor/%dx%d/apps/gpu-switcher.png" % (s, s)), s, png(s))
-    write_png(os.path.join(OUT, "hicolor/22x22@2/apps/gpu-switcher.png"), 44, png(44))
-    write_png(os.path.join(OUT, "hicolor/22x22@3/apps/gpu-switcher.png"), 66, png(66))
+    for suffix, badge in BADGES.items():
+        name = "gpu-switcher" + suffix
+        svg = icon_svg(suffix)
+
+        # Cutefish theme overlay (used by the compositor/tray)
+        write_text(os.path.join(OUT, "Cutefish/apps/scalable/%s.svg" % name), svg)
+        write_png(os.path.join(OUT, "Cutefish/apps/22/%s.png" % name), 22, png(22, badge))
+        write_png(os.path.join(OUT, "Cutefish/apps@2x/22/%s.png" % name), 44, png(44, badge))
+        write_png(os.path.join(OUT, "Cutefish/apps@3x/22/%s.png" % name), 66, png(66, badge))
+
+        # hicolor fallback (and for the app launcher / menus)
+        write_text(os.path.join(OUT, "hicolor/scalable/apps/%s.svg" % name), svg)
+        for s in (22, 24, 32, 48, 64):
+            write_png(os.path.join(OUT, "hicolor/%dx%d/apps/%s.png" % (s, s, name)),
+                      s, png(s, badge))
+        write_png(os.path.join(OUT, "hicolor/22x22@2/apps/%s.png" % name), 44, png(44, badge))
+        write_png(os.path.join(OUT, "hicolor/22x22@3/apps/%s.png" % name), 66, png(66, badge))
     print("icons written to", OUT)
 
 
