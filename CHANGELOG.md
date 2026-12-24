@@ -4,6 +4,11 @@ Todos los cambios relevantes de GPU Switcher se documentan aquí.
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/)
 y el versionado usa [SemVer](https://semver.org/lang/es/).
 
+## [1.2.1] - 2026-12-24
+
+### Corregido
+- Completar en `install.sh` los cambios anunciados en 1.2.0: conservar el perfil existente al reinstalar y retirar la unidad systemd de usuario antigua.
+
 ## [1.2.0] - 2026-12-24
 
 ### Añadido
