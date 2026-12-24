@@ -25,6 +25,7 @@ SERVICE_UNIT = "/etc/systemd/system/gpu-switcher-dgpu-poweroff.service"
 INSTALLER = os.path.expanduser("~/.local/share/gpu-switcher/install.sh")
 
 DGPU_PCI = "/sys/bus/pci/devices/0000:01:00.0"
+BOOT_ID_FILE = "/proc/sys/kernel/random/boot_id"
 
 INSTANCE_NAME = "io.github.soycanopa.GpuSwitcher"
 ICON_NAME = "gpu-switcher"
@@ -51,9 +52,9 @@ Categories=Utility;System;
 """ % (TRAY_WRAPPER, ICON_NAME)
 
 # menu ids
-(ID_INTEL, ID_RADEON, ID_SEP1, ID_NOW, ID_BOOT, ID_SEP2,
+(ID_INTEL, ID_RADEON, ID_SEP1, ID_NOW, ID_BOOT, ID_PENDING, ID_SEP2,
  ID_APPLY, ID_ERROR, ID_REBOOT, ID_SEP3, ID_QUIT,
- ID_AUTOSTART, ID_SEP4) = range(10, 23)
+ ID_AUTOSTART, ID_SEP4) = range(10, 24)
 
 HELPER_LAST_ERROR = [""]
 
@@ -74,6 +75,19 @@ def boot_time():
     except Exception:
         pass
     return 0
+
+
+def current_boot_id():
+    """Identificador único del arranque actual (vacío si no está disponible)."""
+    return read_text(BOOT_ID_FILE) or ""
+
+
+def profile_label(profile):
+    return "Intel (Radeon apagada)" if profile == "intel" else "Radeon habilitada"
+
+
+def profile_short(profile):
+    return "Intel" if profile == "intel" else "Radeon"
 
 
 def active_profile():
@@ -185,6 +199,7 @@ class GpuSwitcher(dbus.service.Object):
         self.state = load_state()
         if self.state.get("selected") not in ("intel", "radeon"):
             self.state["selected"] = active_profile()
+        self._migrate_state()
         self.applying = False
         self.last_error = ""
         self._last_summary = None
@@ -201,14 +216,50 @@ class GpuSwitcher(dbus.service.Object):
     def _save(self):
         save_state(self.state)
 
+    def _migrate_state(self):
+        """Normaliza el estado y descarta cambios pendientes de arranques viejos."""
+        st = self.state
+        if "pending" not in st:
+            legacy = float(st.pop("applied_at", 0) or 0)
+            if legacy > boot_time():
+                st["pending"] = {
+                    "profile": active_profile(),
+                    "boot_id": current_boot_id(),
+                    "requested_at": legacy,
+                }
+            else:
+                st["pending"] = None
+        st.pop("applied_at", None)
+        p = st.get("pending")
+        if not isinstance(p, dict) or p.get("profile") not in ("intel", "radeon"):
+            st["pending"] = None
+        elif not self._pending_is_current(p):
+            st["pending"] = None
+
+    @staticmethod
+    def _pending_is_current(pending):
+        bid = current_boot_id()
+        if bid:
+            return pending.get("boot_id") == bid
+        # Sin boot_id legible: se conserva el criterio antiguo basado en btime.
+        return float(pending.get("requested_at", 0)) > boot_time()
+
     def selected(self):
         return self.state.get("selected", active_profile())
 
-    def applied_at(self):
-        return float(self.state.get("applied_at", 0))
+    def pending(self):
+        p = self.state.get("pending")
+        if isinstance(p, dict) and p.get("profile") in ("intel", "radeon"):
+            return p
+        return None
+
+    def pending_profile(self):
+        p = self.pending()
+        return p.get("profile") if p else None
 
     def reboot_pending(self):
-        return self.applied_at() > boot_time()
+        p = self.pending()
+        return bool(p) and self._pending_is_current(p)
 
     def dgpu_status(self):
         if not os.path.exists(os.path.join(DGPU_PCI, "driver")):
@@ -224,11 +275,11 @@ class GpuSwitcher(dbus.service.Object):
         if self.applying:
             return "Aplicando cambio…"
         if self.reboot_pending():
-            return "Reiniciá para aplicar el cambio"
+            return "Reiniciá para aplicar: " + profile_label(self.pending_profile())
         act = active_profile()
         if self.selected() != act:
             return "Cambio sin aplicar"
-        return "Intel (Radeon apagada)" if act == "intel" else "Radeon habilitada"
+        return profile_label(act)
 
     # ---------- SNI properties ----------
     def props(self):
@@ -353,7 +404,13 @@ class GpuSwitcher(dbus.service.Object):
             def done():
                 self.applying = False
                 if r == 0:
-                    self.state["applied_at"] = time.time()
+                    self.state["pending"] = {
+                        "profile": profile,
+                        "boot_id": current_boot_id(),
+                        "requested_at": time.time(),
+                    }
+                    self.state.pop("applied_at", None)
+                    self.confirm_reboot_until = 0.0
                     self._save()
                 else:
                     msg = HELPER_LAST_ERROR[0]
@@ -513,10 +570,17 @@ class DbMenu(dbus.service.Object):
             "visible": True,
         }
         p[ID_BOOT] = {
-            "label": "Arranque configurado: " + ("Intel (Radeon apagada)" if act == "intel" else "Radeon habilitada"),
+            "label": "Arranque configurado: " + profile_label(act),
             "type": "standard",
             "enabled": False,
             "visible": True,
+        }
+        pend = t.pending_profile() if pending_reboot else None
+        p[ID_PENDING] = {
+            "label": ("Al reiniciar se aplicará: " + profile_label(pend)) if pend else "",
+            "type": "standard",
+            "enabled": False,
+            "visible": pending_reboot,
         }
         p[ID_SEP2] = {"type": "separator", "visible": True}
         if t.applying:
@@ -538,10 +602,11 @@ class DbMenu(dbus.service.Object):
             "enabled": False,
             "visible": bool(err),
         }
+        target = (" a " + profile_short(pend)) if pend else ""
         if t.reboot_confirming():
-            reboot_label = "¿Seguro? Pulsá de nuevo para reiniciar ahora"
+            reboot_label = "¿Seguro? Pulsá de nuevo para reiniciar" + target
         else:
-            reboot_label = "Reiniciar ahora para aplicar"
+            reboot_label = "Reiniciar ahora para aplicar" + target
         p[ID_REBOOT] = {
             "label": reboot_label,
             "type": "standard",
@@ -575,7 +640,10 @@ class DbMenu(dbus.service.Object):
             return dbus.Struct((dbus.Int32(i), dbus.Dictionary(d, signature="sv"),
                                 dbus.Array([], signature="v")), signature="ia{sv}av")
 
-        ids = [ID_INTEL, ID_RADEON, ID_SEP1, ID_NOW, ID_BOOT, ID_SEP2, ID_APPLY]
+        ids = [ID_INTEL, ID_RADEON, ID_SEP1, ID_NOW, ID_BOOT]
+        if p[ID_PENDING]["visible"]:
+            ids.append(ID_PENDING)
+        ids += [ID_SEP2, ID_APPLY]
         if p[ID_ERROR]["visible"]:
             ids.append(ID_ERROR)
         if p[ID_REBOOT]["visible"]:
