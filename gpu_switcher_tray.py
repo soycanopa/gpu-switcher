@@ -22,7 +22,11 @@ STATE_DIR = os.path.expanduser("~/.config/gpu-switcher")
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 SYS_PROFILE = "/etc/gpu-switcher/profile"
 HELPER = "/usr/local/libexec/gpu-switcher-helper"
+DGPU_OFF = "/usr/local/libexec/gpu-switcher-dgpu-off"
 SERVICE_UNIT = "/etc/systemd/system/gpu-switcher-dgpu-poweroff.service"
+POLKIT_RULE = "/etc/polkit-1/rules.d/49-gpu-switcher.rules"
+LOGROTATE_FILE = "/etc/logrotate.d/gpu-switcher"
+SYS_VERSION_FILE = "/etc/gpu-switcher/version"
 INSTALLER = os.path.expanduser("~/.local/share/gpu-switcher/install.sh")
 
 DGPU_PCI_FALLBACK = "/sys/bus/pci/devices/0000:01:00.0"
@@ -34,6 +38,10 @@ ICON_NAME = "gpu-switcher"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ICONS_SRC = os.path.join(SCRIPT_DIR, "icons")
 ICONS_DEST = os.path.expanduser("~/.local/share/icons")
+HELPER_SRC = os.path.join(SCRIPT_DIR, "gpu-switcher-helper")
+DGPU_OFF_SRC = os.path.join(SCRIPT_DIR, "gpu-switcher-dgpu-off")
+SERVICE_UNIT_SRC = os.path.join(SCRIPT_DIR, "gpu-switcher-dgpu-poweroff.service")
+VERSION_FILE = os.path.join(SCRIPT_DIR, "VERSION")
 
 AUTOSTART_FILE = os.path.expanduser("~/.config/autostart/gpu-switcher.desktop")
 TRAY_WRAPPER = os.path.expanduser("~/.local/bin/gpu-switcher-tray")
@@ -63,6 +71,7 @@ AUTOSTART_DESKTOP_DISABLED = AUTOSTART_DESKTOP.replace(
 (ID_INTEL, ID_RADEON, ID_SEP1, ID_NOW, ID_BOOT, ID_PENDING, ID_SEP2,
  ID_APPLY, ID_ERROR, ID_REBOOT, ID_SEP3, ID_QUIT,
  ID_AUTOSTART, ID_SEP4) = range(10, 24)
+(ID_UPDATE, ID_VERSION) = range(24, 26)
 
 HELPER_LAST_ERROR = [""]
 
@@ -73,6 +82,29 @@ def read_text(path):
             return f.read().strip()
     except Exception:
         return None
+
+
+def read_version(path):
+    return read_text(path) or ""
+
+
+def files_equal(a, b):
+    try:
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            return fa.read() == fb.read()
+    except OSError:
+        return False
+
+
+def system_needs_install():
+    """True si los componentes instalados no coinciden con los del repo."""
+    for src, dst in ((HELPER_SRC, HELPER), (DGPU_OFF_SRC, DGPU_OFF),
+                     (SERVICE_UNIT_SRC, SERVICE_UNIT)):
+        if not files_equal(src, dst):
+            return True
+    if not (os.path.exists(POLKIT_RULE) and os.path.exists(LOGROTATE_FILE)):
+        return True
+    return read_version(VERSION_FILE) != read_version(SYS_VERSION_FILE)
 
 
 def find_dgpu(sys_root="/sys"):
@@ -228,6 +260,7 @@ class GpuSwitcher(dbus.service.Object):
         self.last_error = ""
         self._last_summary = None
         self.confirm_reboot_until = 0.0
+        self.needs_install = system_needs_install()
         if not self.state.get("autostart_initialized"):
             try:
                 set_autostart(True)
@@ -395,6 +428,7 @@ class GpuSwitcher(dbus.service.Object):
 
     # ---------- actions ----------
     def refresh(self, force=False):
+        self.needs_install = system_needs_install()
         summary = self.status_summary()
         if force or summary != self._last_summary:
             self._last_summary = summary
@@ -413,7 +447,7 @@ class GpuSwitcher(dbus.service.Object):
             self._save()
             self.refresh()
 
-    def apply_async(self):
+    def apply_async(self, install_only=False):
         if self.applying:
             return
         profile = self.selected()
@@ -423,24 +457,26 @@ class GpuSwitcher(dbus.service.Object):
 
         def work():
             r = 0
-            # Si falta la parte del sistema (primera vez o instalación vieja),
+            # Si falta la parte del sistema o no coincide con la del repo,
             # pedir una sola vez la contraseña y ejecutar install.sh como root.
-            if not (os.path.exists(HELPER) and os.path.exists(SERVICE_UNIT)):
+            if install_only or system_needs_install():
                 r = run_pkexec(["pkexec", INSTALLER])
-            if r == 0:
+            if r == 0 and not install_only:
                 r = run_helper("apply", profile)
 
             def done():
                 self.applying = False
                 if r == 0:
-                    self.state["pending"] = {
-                        "profile": profile,
-                        "boot_id": current_boot_id(),
-                        "requested_at": time.time(),
-                    }
-                    self.state.pop("applied_at", None)
-                    self.confirm_reboot_until = 0.0
-                    self._save()
+                    if not install_only:
+                        self.state["pending"] = {
+                            "profile": profile,
+                            "boot_id": current_boot_id(),
+                            "requested_at": time.time(),
+                        }
+                        self.state.pop("applied_at", None)
+                        self.confirm_reboot_until = 0.0
+                        self._save()
+                    self.last_error = ""
                 else:
                     msg = HELPER_LAST_ERROR[0]
                     if not msg:
@@ -449,7 +485,7 @@ class GpuSwitcher(dbus.service.Object):
                         elif r == 127:
                             msg = "no autorizado"
                         else:
-                            msg = "falló el helper (código %d)" % r
+                            msg = "falló la operación (código %d)" % r
                     self.last_error = msg
                 self.refresh(force=True)
                 return False
@@ -502,6 +538,9 @@ class GpuSwitcher(dbus.service.Object):
         elif item_id == ID_APPLY:
             if not self.applying and self.selected() != active_profile():
                 self.apply_async()
+        elif item_id == ID_UPDATE:
+            if not self.applying and self.needs_install:
+                self.apply_async(install_only=True)
         elif item_id == ID_AUTOSTART:
             set_autostart(not autostart_enabled())
             self.refresh(force=True)
@@ -661,6 +700,24 @@ class DbMenu(dbus.service.Object):
             "enabled": not t.applying,
             "visible": pending_reboot,
         }
+        p[ID_UPDATE] = {
+            "label": "Instalar/actualizar componentes del sistema (pide contraseña)",
+            "type": "standard",
+            "enabled": not t.applying,
+            "visible": bool(getattr(t, "needs_install", False)),
+        }
+        repo_ver = read_version(VERSION_FILE) or "?"
+        sys_ver = read_version(SYS_VERSION_FILE) or "no instalada"
+        if sys_ver == repo_ver:
+            ver_label = "GPU Switcher v" + repo_ver
+        else:
+            ver_label = "GPU Switcher v%s · sistema: %s" % (repo_ver, sys_ver)
+        p[ID_VERSION] = {
+            "label": ver_label,
+            "type": "standard",
+            "enabled": False,
+            "visible": True,
+        }
         p[ID_SEP3] = {"type": "separator", "visible": pending_reboot}
         auto = autostart_enabled()
         p[ID_AUTOSTART] = {
@@ -694,9 +751,11 @@ class DbMenu(dbus.service.Object):
         ids += [ID_SEP2, ID_APPLY]
         if p[ID_ERROR]["visible"]:
             ids.append(ID_ERROR)
+        if p[ID_UPDATE]["visible"]:
+            ids.append(ID_UPDATE)
         if p[ID_REBOOT]["visible"]:
             ids += [ID_REBOOT, ID_SEP3]
-        ids += [ID_AUTOSTART, ID_SEP4, ID_QUIT]
+        ids += [ID_AUTOSTART, ID_VERSION, ID_SEP4, ID_QUIT]
         kids = [node(i) for i in ids]
         return dbus.Struct((dbus.Int32(0), dbus.Dictionary({}, signature="sv"),
                             dbus.Array(kids, signature="v")), signature="ia{sv}av")
