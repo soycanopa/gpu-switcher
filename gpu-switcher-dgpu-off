@@ -59,7 +59,9 @@ if [ ! -d "$DBG/apple_gmux" ]; then
 fi
 
 # Make sure apple_gmux is loaded; its debugfs dir may appear right after.
-command -v modprobe >/dev/null 2>&1 && modprobe apple_gmux >/dev/null 2>&1 || true
+if command -v modprobe >/dev/null 2>&1; then
+  modprobe apple_gmux >/dev/null 2>&1 || true
+fi
 port=""
 for _ in $(seq 1 150); do
   if [ -e "$DBG/apple_gmux/selected_port" ] && [ -e "$DBG/apple_gmux/selected_port_data" ]; then

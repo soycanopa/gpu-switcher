@@ -4,7 +4,6 @@
 #   --purge   elimina también la copia de la app en ~/.local/share/gpu-switcher
 set -uo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 usage() {
   echo "Uso: sudo $0 [--purge] [usuario]"
@@ -41,7 +40,6 @@ if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ] || ! id "$TARGET_USER" >
 fi
 USER_NAME="$TARGET_USER"
 USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
-USER_GROUP="$(id -gn "$USER_NAME")"
 APP_DIR="$USER_HOME/.local/share/gpu-switcher"
 
 # No desinstalar mientras hay una operación del helper en curso.
