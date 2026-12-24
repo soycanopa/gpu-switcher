@@ -148,4 +148,4 @@ README.md                             Esta documentación
 
 - Proyecto específico para MacBookPro14,3; otras máquinas con gmux requieren revisar la dirección PCI de la dGPU y el comportamiento del firmware.
 - El apagado se hace escribiendo directamente en el debugfs de `apple_gmux`. Es la misma secuencia que usa el kernel, pero conviene mantener una copia de seguridad y probar primero el perfil Intel en un entorno controlado.
-- No se distribuye una licencia explícita en este repositorio.
+- Licencia MIT (ver `LICENSE`).
