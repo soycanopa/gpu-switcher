@@ -25,7 +25,7 @@ HELPER = "/usr/local/libexec/gpu-switcher-helper"
 SERVICE_UNIT = "/etc/systemd/system/gpu-switcher-dgpu-poweroff.service"
 INSTALLER = os.path.expanduser("~/.local/share/gpu-switcher/install.sh")
 
-DGPU_PCI = "/sys/bus/pci/devices/0000:01:00.0"
+DGPU_PCI_FALLBACK = "/sys/bus/pci/devices/0000:01:00.0"
 BOOT_ID_FILE = "/proc/sys/kernel/random/boot_id"
 
 INSTANCE_NAME = "io.github.soycanopa.GpuSwitcher"
@@ -73,6 +73,28 @@ def read_text(path):
             return f.read().strip()
     except Exception:
         return None
+
+
+def find_dgpu(sys_root="/sys"):
+    """Localiza la GPU dedicada AMD por sysfs (vendor 0x1002 + clase VGA/3D)."""
+    override = os.environ.get("GPU_SWITCHER_DGPU_PCI")
+    if override:
+        return override
+    base = os.path.join(sys_root, "bus", "pci", "devices")
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        names = []
+    for name in names:
+        dev = os.path.join(base, name)
+        vendor = (read_text(os.path.join(dev, "vendor")) or "").lower()
+        cls = (read_text(os.path.join(dev, "class")) or "").lower()
+        if vendor == "0x1002" and cls.startswith("0x0300"):
+            return dev
+    return os.path.join(base, "0000:01:00.0")
+
+
+DGPU_PCI = find_dgpu()
 
 
 def boot_time():
@@ -264,6 +286,8 @@ class GpuSwitcher(dbus.service.Object):
         return bool(p) and self._pending_is_current(p)
 
     def dgpu_status(self):
+        if not os.path.exists(DGPU_PCI):
+            return "no detectada"
         if not os.path.exists(os.path.join(DGPU_PCI, "driver")):
             return "sin driver (apagada)"
         st = read_text(os.path.join(DGPU_PCI, "power", "runtime_status")) or "?"
