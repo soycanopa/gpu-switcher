@@ -1,0 +1,16 @@
+[Unit]
+Description=GPU Switcher: apagar GPU dedicada Radeon (perfil Intel)
+DefaultDependencies=no
+ConditionPathExists=/etc/gpu-switcher/profile
+After=systemd-udevd.service systemd-udev-trigger.service systemd-modules-load.service sys-kernel-debug.mount
+Before=basic.target graphical.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/gpu-switcher-dgpu-off
+RemainAfterExit=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=sysinit.target

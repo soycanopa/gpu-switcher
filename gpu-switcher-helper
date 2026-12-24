@@ -1,0 +1,94 @@
+#!/bin/bash
+# gpu-switcher-helper: privileged helper for GPU Switcher.
+# Only accepts:  apply intel | apply radeon | status
+set -u
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+PROFILE_DIR=/etc/gpu-switcher
+PROFILE_FILE=$PROFILE_DIR/profile
+CONF=/etc/modprobe.d/zz-gpu-switcher.conf
+LOG=/var/log/gpu-switcher.log
+SERVICE=gpu-switcher-dgpu-poweroff.service
+
+log() { echo "$(date -Is) $*" >> "$LOG" 2>/dev/null; }
+die() { echo "ERROR: $*" >&2; log "ERROR $*"; exit 1; }
+
+[ "$(id -u)" = "0" ] || die "must run as root"
+
+expected_conf() {
+  if [ "$1" = "intel" ]; then
+    cat <<'CONF'
+# Managed by GPU Switcher (perfil: intel / Radeon apagada)
+blacklist amdgpu
+blacklist radeon
+install amdgpu /bin/false
+install radeon /bin/false
+CONF
+  fi
+}
+
+ensure_service() {
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  if [ -f "/etc/systemd/system/$SERVICE" ]; then
+    systemctl enable "$SERVICE" >/dev/null 2>&1 || true
+  fi
+}
+
+cmd="${1:-}"
+case "$cmd" in
+  status)
+    if [ -r "$PROFILE_FILE" ]; then cat "$PROFILE_FILE"; else echo "unconfigured"; fi
+    ;;
+  apply)
+    profile="${2:-}"
+    case "$profile" in intel|radeon) ;; *) die "perfil invalido: $profile" ;; esac
+    mkdir -p "$PROFILE_DIR" || die "no se pudo crear $PROFILE_DIR"
+    prev_profile=""
+    [ -r "$PROFILE_FILE" ] && prev_profile="$(cat "$PROFILE_FILE")"
+    prev_conf=""
+    [ -r "$CONF" ] && prev_conf="$(cat "$CONF")"
+
+    want_conf="$(expected_conf "$profile")"
+    if [ "$profile" = "radeon" ]; then
+      if [ "$prev_profile" = "radeon" ] && [ ! -e "$CONF" ]; then
+        ensure_service
+        echo "OK $profile (sin cambios)"
+        exit 0
+      fi
+    else
+      if [ "$prev_profile" = "intel" ] && [ "$prev_conf" = "$want_conf" ]; then
+        ensure_service
+        echo "OK $profile (sin cambios)"
+        exit 0
+      fi
+    fi
+
+    if [ "$profile" = "intel" ]; then
+      expected_conf intel > "$CONF" || die "no se pudo escribir $CONF"
+    else
+      rm -f "$CONF"
+    fi
+    printf '%s\n' "$profile" > "$PROFILE_FILE"
+
+    if ! command -v update-initramfs >/dev/null 2>&1; then
+      printf '%s\n' "$prev_profile" > "$PROFILE_FILE"
+      if [ -n "$prev_conf" ]; then printf '%s\n' "$prev_conf" > "$CONF"; else rm -f "$CONF"; fi
+      die "update-initramfs no esta instalado"
+    fi
+    out="$(update-initramfs -u -k all 2>&1)"
+    rc=$?
+    if [ $rc -ne 0 ]; then
+      # rollback and try to restore the previous initramfs
+      if [ -n "$prev_profile" ]; then printf '%s\n' "$prev_profile" > "$PROFILE_FILE"; else rm -f "$PROFILE_FILE"; fi
+      if [ -n "$prev_conf" ]; then printf '%s\n' "$prev_conf" > "$CONF"; else rm -f "$CONF"; fi
+      update-initramfs -u -k all >/dev/null 2>&1
+      log "update-initramfs failed: $(echo "$out" | tail -3 | tr '\n' ' ')"
+      die "fallo update-initramfs: $(echo "$out" | tail -1)"
+    fi
+    ensure_service
+    log "perfil aplicado: $profile"
+    echo "OK $profile"
+    ;;
+  *)
+    die "uso: gpu-switcher-helper apply intel|radeon | status"
+    ;;
+esac

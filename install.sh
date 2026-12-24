@@ -1,0 +1,89 @@
+#!/bin/bash
+# Instalador de GPU Switcher.
+# Uso: sudo ./install.sh [usuario]   o   pkexec ./install.sh
+set -u
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+[ "$(id -u)" = "0" ] || { echo "ERROR: ejecuta este instalador como root (sudo o pkexec)" >&2; exit 1; }
+
+TARGET_USER="${SUDO_USER:-}"
+if [ -z "$TARGET_USER" ] && [ -n "${PKEXEC_UID:-}" ]; then
+  TARGET_USER="$(id -nu "$PKEXEC_UID" 2>/dev/null || true)"
+fi
+if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ]; then
+  TARGET_USER="${1:-}"
+fi
+if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ] || ! id "$TARGET_USER" >/dev/null 2>&1; then
+  echo "ERROR: no se pudo determinar el usuario de escritorio. Usa: sudo $0 <usuario>" >&2
+  exit 1
+fi
+USER_NAME="$TARGET_USER"
+USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
+USER_GROUP="$(id -gn "$USER_NAME")"
+APP_DIR="$USER_HOME/.local/share/gpu-switcher"
+
+# Si el repo se clonó en otra ruta, copiar la app a ~/.local/share/gpu-switcher.
+if [ "$(realpath "$SRC_DIR")" != "$(realpath -m "$APP_DIR")" ]; then
+  echo "Copiando la app a $APP_DIR..."
+  install -d -m 0755 -o "$USER_NAME" -g "$USER_GROUP" "$APP_DIR" || { echo "ERROR: no se pudo crear $APP_DIR" >&2; exit 1; }
+  for item in gpu_switcher_tray.py gpu-switcher-helper gpu-switcher-dgpu-off gpu-switcher-dgpu-poweroff.service install.sh make_icons.py icons README.md; do
+    [ -e "$SRC_DIR/$item" ] || continue
+    if [ -d "$SRC_DIR/$item" ]; then
+      install -d -m 0755 -o "$USER_NAME" -g "$USER_GROUP" "$APP_DIR/$item" || exit 1
+      cp -a "$SRC_DIR/$item/." "$APP_DIR/$item/" || exit 1
+    else
+      cp -a "$SRC_DIR/$item" "$APP_DIR/$item" || exit 1
+    fi
+  done
+  chown -R "$USER_NAME:$USER_GROUP" "$APP_DIR" || exit 1
+fi
+
+echo "Instalando componentes del sistema..."
+install -d -m 0755 /usr/local/libexec /etc/gpu-switcher /etc/polkit-1/rules.d || { echo "ERROR: no se pudieron crear los directorios del sistema" >&2; exit 1; }
+install -m 0755 "$SRC_DIR/gpu-switcher-helper" /usr/local/libexec/gpu-switcher-helper || { echo "ERROR: no se pudo instalar el helper" >&2; exit 1; }
+install -m 0755 "$SRC_DIR/gpu-switcher-dgpu-off" /usr/local/libexec/gpu-switcher-dgpu-off || { echo "ERROR: no se pudo instalar el apagado de dGPU" >&2; exit 1; }
+install -m 0644 "$SRC_DIR/gpu-switcher-dgpu-poweroff.service" /etc/systemd/system/gpu-switcher-dgpu-poweroff.service || { echo "ERROR: no se pudo instalar el servicio" >&2; exit 1; }
+
+cat > /etc/polkit-1/rules.d/49-gpu-switcher.rules <<RULES
+// GPU Switcher: permitir al usuario $USER_NAME ejecutar solo el helper por pkexec sin pedir contraseña
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.policykit.exec" &&
+        action.lookup("program") == "/usr/local/libexec/gpu-switcher-helper" &&
+        subject.user == "$USER_NAME") {
+        return polkit.Result.YES;
+    }
+});
+RULES
+chmod 0644 /etc/polkit-1/rules.d/49-gpu-switcher.rules
+
+echo "Instalando lanzador y autoarranque para $USER_NAME..."
+install -d -m 0755 -o "$USER_NAME" -g "$USER_GROUP" "$USER_HOME/.local/bin" "$USER_HOME/.config/autostart" || { echo "ERROR: no se pudieron crear los directorios del usuario" >&2; exit 1; }
+cat > "$USER_HOME/.local/bin/gpu-switcher-tray" <<LAUNCHER
+#!/bin/sh
+exec /usr/bin/python3 "$APP_DIR/gpu_switcher_tray.py" "\$@"
+LAUNCHER
+chown "$USER_NAME:$USER_GROUP" "$USER_HOME/.local/bin/gpu-switcher-tray"
+chmod 0755 "$USER_HOME/.local/bin/gpu-switcher-tray"
+
+cat > "$USER_HOME/.config/autostart/gpu-switcher.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=GPU Switcher
+Name[es]=Selector de GPU
+Comment=Icono en la barra para elegir la GPU de arranque (Intel / Radeon)
+Exec=$USER_HOME/.local/bin/gpu-switcher-tray
+Icon=gpu-switcher
+Terminal=false
+X-GNOME-Autostart-enabled=true
+Categories=Utility;System;
+DESKTOP
+chown "$USER_NAME:$USER_GROUP" "$USER_HOME/.config/autostart/gpu-switcher.desktop"
+chmod 0644 "$USER_HOME/.config/autostart/gpu-switcher.desktop"
+
+systemctl daemon-reload || { echo "ERROR: fallo systemctl daemon-reload" >&2; exit 1; }
+systemctl enable gpu-switcher-dgpu-poweroff.service || { echo "ERROR: no se pudo habilitar el servicio de apagado" >&2; exit 1; }
+
+/usr/local/libexec/gpu-switcher-helper apply intel || { echo "ERROR: fallo al aplicar el perfil inicial" >&2; exit 1; }
+echo "OK instalado; usuario: $USER_NAME; perfil inicial: intel"
+echo "Lanza la app con: $USER_HOME/.local/bin/gpu-switcher-tray &"

@@ -1,0 +1,47 @@
+#!/bin/bash
+# Called at boot by gpu-switcher-dgpu-poweroff.service.
+# With the "intel" profile the amdgpu driver is blacklisted, so nothing tells
+# the Apple gmux to cut power to the discrete GPU.  Do it here through the
+# apple_gmux debugfs interface (same write sequence the kernel uses in
+# gmux_set_discrete_state(): port 0x50 <- 1, then port 0x50 <- 0).
+set -u
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+LOG=/var/log/gpu-switcher.log
+PROFILE_FILE=/etc/gpu-switcher/profile
+DGPU=/sys/bus/pci/devices/0000:01:00.0
+DBG=/sys/kernel/debug
+
+log() { echo "$(date -Is) dgpu-poweroff: $*" >> "$LOG" 2>/dev/null; }
+
+[ "$(cat "$PROFILE_FILE" 2>/dev/null || true)" = "intel" ] || exit 0
+
+# Never cut power while a driver is bound to the dGPU.
+if [ -e "$DGPU/driver" ]; then
+  log "driver bound ($(basename "$(readlink "$DGPU/driver")")); skipping"
+  exit 0
+fi
+
+if [ ! -d "$DBG/apple_gmux" ]; then
+  mountpoint -q "$DBG" 2>/dev/null || mount -t debugfs none "$DBG" 2>/dev/null || true
+fi
+
+# Make sure apple_gmux is loaded; its debugfs dir may appear right after.
+command -v modprobe >/dev/null 2>&1 && modprobe apple_gmux >/dev/null 2>&1 || true
+port=""
+for _ in $(seq 1 150); do
+  if [ -e "$DBG/apple_gmux/selected_port" ] && [ -e "$DBG/apple_gmux/selected_port_data" ]; then
+    port="$DBG/apple_gmux/selected_port"
+    break
+  fi
+  sleep 0.1
+done
+if [ -z "$port" ]; then
+  log "apple_gmux debugfs not found; cannot power off dGPU"
+  exit 0
+fi
+
+printf '80\n' > "$port" || { log "cannot select gmux port 0x50"; exit 0; }
+printf '\001' > "$DBG/apple_gmux/selected_port_data" || { log "write 1 to gmux port 0x50 failed"; exit 0; }
+printf '\000' > "$DBG/apple_gmux/selected_port_data" || { log "write 0 to gmux port 0x50 failed"; exit 0; }
+log "dGPU powered off via apple_gmux"
+exit 0

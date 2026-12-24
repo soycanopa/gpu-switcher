@@ -1,0 +1,662 @@
+#!/usr/bin/python3
+"""GPU Switcher: menubar (StatusNotifierItem) app to choose the boot GPU profile.
+
+Runs as the desktop user.  System changes are delegated to
+/usr/local/libexec/gpu-switcher-helper (run through pkexec; a polkit rule
+authorises only that helper for the desktop user).
+"""
+import os
+import sys
+import json
+import time
+import subprocess
+import threading
+
+import dbus
+import dbus.service
+import dbus.mainloop.glib
+from gi.repository import GLib
+
+STATE_DIR = os.path.expanduser("~/.config/gpu-switcher")
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+SYS_PROFILE = "/etc/gpu-switcher/profile"
+HELPER = "/usr/local/libexec/gpu-switcher-helper"
+SERVICE_UNIT = "/etc/systemd/system/gpu-switcher-dgpu-poweroff.service"
+INSTALLER = os.path.expanduser("~/.local/share/gpu-switcher/install.sh")
+
+DGPU_PCI = "/sys/bus/pci/devices/0000:01:00.0"
+
+INSTANCE_NAME = "io.github.soycanopa.GpuSwitcher"
+ICON_NAME = "gpu-switcher"
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+ICONS_SRC = os.path.join(SCRIPT_DIR, "icons")
+ICONS_DEST = os.path.expanduser("~/.local/share/icons")
+
+AUTOSTART_FILE = os.path.expanduser("~/.config/autostart/gpu-switcher.desktop")
+TRAY_WRAPPER = os.path.expanduser("~/.local/bin/gpu-switcher-tray")
+USER_UNIT = "gpu-switcher-tray.service"
+USER_UNIT_LINK = os.path.expanduser("~/.config/systemd/user/default.target.wants/" + USER_UNIT)
+
+AUTOSTART_DESKTOP = """[Desktop Entry]
+Type=Application
+Name=GPU Switcher
+Name[es]=Selector de GPU
+Comment=Icono en la barra para elegir la GPU de arranque (Intel / Radeon)
+Exec=%s
+Icon=%s
+Terminal=false
+X-GNOME-Autostart-enabled=true
+Categories=Utility;System;
+""" % (TRAY_WRAPPER, ICON_NAME)
+
+# menu ids
+(ID_INTEL, ID_RADEON, ID_SEP1, ID_NOW, ID_BOOT, ID_SEP2,
+ ID_APPLY, ID_ERROR, ID_REBOOT, ID_SEP3, ID_QUIT,
+ ID_AUTOSTART, ID_SEP4) = range(10, 23)
+
+HELPER_LAST_ERROR = [""]
+
+
+def read_text(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except Exception:
+        return None
+
+
+def boot_time():
+    try:
+        for line in open("/proc/stat"):
+            if line.startswith("btime "):
+                return int(line.split()[1])
+    except Exception:
+        pass
+    return 0
+
+
+def active_profile():
+    """Profile currently installed on disk ('intel' or 'radeon')."""
+    p = read_text(SYS_PROFILE)
+    if p in ("intel", "radeon"):
+        return p
+    return "radeon"  # unconfigured: current kernel cmdline loads amdgpu
+
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(state):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, STATE_FILE)
+
+
+def ensure_icons():
+    """Copy the bundled white icon into the user's icon theme overlay.
+
+    Cutefish's SNI implementation only uses IconName (no IconPixmap); the
+    default theme's video-display icon is dark and vanishes on the dark panel,
+    so we ship our own icon under ~/.local/share/icons.
+    """
+    if not os.path.isdir(ICONS_SRC):
+        return False
+    changed = False
+    for dirpath, _dirs, files in os.walk(ICONS_SRC):
+        for fn in files:
+            src = os.path.join(dirpath, fn)
+            rel = os.path.relpath(src, ICONS_SRC)
+            dst = os.path.join(ICONS_DEST, rel)
+            try:
+                with open(src, "rb") as f:
+                    data = f.read()
+                try:
+                    with open(dst, "rb") as f:
+                        if f.read() == data:
+                            continue
+                except OSError:
+                    pass
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                tmp = dst + ".tmp"
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                os.replace(tmp, dst)
+                changed = True
+            except OSError:
+                pass
+    return changed
+
+
+def autostart_file_enabled():
+    txt = read_text(AUTOSTART_FILE)
+    if txt is None:
+        return False
+    if "Hidden=true" in txt or "X-GNOME-Autostart-enabled=false" in txt:
+        return False
+    return True
+
+
+def autostart_enabled():
+    """True if the app will start with the session (XDG autostart entry).
+
+    cutefish-session reads ~/.config/autostart/*.desktop at login, which is
+    the same mechanism the desktop's own helpers use.
+    """
+    return autostart_file_enabled()
+
+
+def set_autostart(enabled):
+    """Enable/disable starting with the session. No root needed."""
+    if enabled:
+        os.makedirs(os.path.dirname(AUTOSTART_FILE), exist_ok=True)
+        tmp = AUTOSTART_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(AUTOSTART_DESKTOP)
+        os.replace(tmp, AUTOSTART_FILE)
+    else:
+        try:
+            os.remove(AUTOSTART_FILE)
+        except OSError:
+            pass
+
+
+def to_variant(v):
+    if isinstance(v, bool):
+        return dbus.Boolean(v)
+    if isinstance(v, int):
+        return dbus.Int32(v)
+    return dbus.String(v)
+
+
+class GpuSwitcher(dbus.service.Object):
+    IFACE = "org.kde.StatusNotifierItem"
+
+    def __init__(self, bus, path):
+        super().__init__(bus, path)
+        self.bus = bus
+        self.state = load_state()
+        if self.state.get("selected") not in ("intel", "radeon"):
+            self.state["selected"] = active_profile()
+        self.applying = False
+        self.last_error = ""
+        self._last_summary = None
+        if not self.state.get("autostart_initialized"):
+            try:
+                set_autostart(True)
+            except Exception:
+                pass
+            self.state["autostart_initialized"] = True
+        self._save()
+
+    # ---------- helpers ----------
+    def _save(self):
+        save_state(self.state)
+
+    def selected(self):
+        return self.state.get("selected", active_profile())
+
+    def applied_at(self):
+        return float(self.state.get("applied_at", 0))
+
+    def reboot_pending(self):
+        return self.applied_at() > boot_time()
+
+    def dgpu_status(self):
+        if not os.path.exists(os.path.join(DGPU_PCI, "driver")):
+            return "sin driver (apagada)"
+        st = read_text(os.path.join(DGPU_PCI, "power", "runtime_status")) or "?"
+        if st == "active":
+            return "encendida"
+        if st == "suspended":
+            return "suspendida (apagada)"
+        return st
+
+    def status_summary(self):
+        if self.applying:
+            return "Aplicando cambio…"
+        if self.reboot_pending():
+            return "Reiniciá para aplicar el cambio"
+        act = active_profile()
+        if self.selected() != act:
+            return "Cambio sin aplicar"
+        return "Intel (Radeon apagada)" if act == "intel" else "Radeon habilitada"
+
+    # ---------- SNI properties ----------
+    def props(self):
+        return {
+            "Category": dbus.String("SystemServices"),
+            "Id": dbus.String("gpu-switcher"),
+            "Title": dbus.String("GPU Switcher"),
+            "Status": dbus.String("Active"),
+            "WindowId": dbus.Int32(0),
+            "IconName": dbus.String(ICON_NAME),
+            "IconPixmap": dbus.Array([], signature="(iiay)"),
+            "OverlayIconName": dbus.String(""),
+            "OverlayIconPixmap": dbus.Array([], signature="(iiay)"),
+            "AttentionIconName": dbus.String(""),
+            "AttentionIconPixmap": dbus.Array([], signature="(iiay)"),
+            "AttentionMovieName": dbus.String(""),
+            "ToolTip": dbus.Struct(
+                (dbus.String(""), dbus.Array([], signature="(iiay)"),
+                 dbus.String("GPU Switcher"), dbus.String(self.status_summary())),
+                signature="sa(iiay)ss"),
+            "ItemIsMenu": dbus.Boolean(True),
+            "Menu": dbus.ObjectPath("/Menu"),
+        }
+
+    def emit_props_changed(self, names):
+        allp = self.props()
+        changed = {n: allp[n] for n in names if n in allp}
+        self.PropertiesChanged(self.IFACE, dbus.Dictionary(changed, signature="sv"),
+                               dbus.Array([], signature="s"))
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
+    def Get(self, interface, name):
+        p = self.props()
+        if name in p:
+            return p[name]
+        raise dbus.exceptions.DBusException("org.freedesktop.DBus.Error.InvalidArgs",
+                                            "No such property %s" % name)
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        return dbus.Dictionary(self.props(), signature="sv")
+
+    @dbus.service.signal("org.freedesktop.DBus.Properties", signature="sa{sv}as")
+    def PropertiesChanged(self, interface, changed, invalidated):
+        pass
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ssv")
+    def Set(self, interface, name, value):
+        pass
+
+    # ---------- SNI methods ----------
+    @dbus.service.method(IFACE, in_signature="ii", out_signature="")
+    def ContextMenu(self, x, y):
+        pass
+
+    @dbus.service.method(IFACE, in_signature="ii", out_signature="")
+    def Activate(self, x, y):
+        pass
+
+    @dbus.service.method(IFACE, in_signature="ii", out_signature="")
+    def SecondaryActivate(self, x, y):
+        pass
+
+    @dbus.service.method(IFACE, in_signature="is", out_signature="")
+    def Scroll(self, delta, orientation):
+        pass
+
+    @dbus.service.signal(IFACE, signature="")
+    def NewIcon(self):
+        pass
+
+    @dbus.service.signal(IFACE, signature="s")
+    def NewStatus(self, status):
+        pass
+
+    @dbus.service.signal(IFACE, signature="s")
+    def NewTitle(self, title):
+        pass
+
+    @dbus.service.signal(IFACE, signature="")
+    def NewToolTip(self):
+        pass
+
+    @dbus.service.signal(IFACE, signature="")
+    def NewMenu(self):
+        pass
+
+    # ---------- actions ----------
+    def refresh(self, force=False):
+        summary = self.status_summary()
+        if force or summary != self._last_summary:
+            self._last_summary = summary
+            self.emit_props_changed(["ToolTip"])
+            self.NewToolTip()
+        if menu is not None:
+            menu.refresh_if_changed(force=force)
+
+    def select(self, profile):
+        if self.selected() != profile:
+            self.state["selected"] = profile
+            self.last_error = ""
+            self._save()
+            self.refresh()
+
+    def apply_async(self):
+        if self.applying:
+            return
+        profile = self.selected()
+        self.applying = True
+        self.last_error = ""
+        self.refresh(force=True)
+
+        def work():
+            r = 0
+            # Si falta la parte del sistema (primera vez o instalación vieja),
+            # pedir una sola vez la contraseña y ejecutar install.sh como root.
+            if not (os.path.exists(HELPER) and os.path.exists(SERVICE_UNIT)):
+                r = run_pkexec(["pkexec", INSTALLER])
+            if r == 0:
+                r = run_helper("apply", profile)
+
+            def done():
+                self.applying = False
+                if r == 0:
+                    self.state["applied_at"] = time.time()
+                    self._save()
+                else:
+                    msg = HELPER_LAST_ERROR[0]
+                    if not msg:
+                        if r == 126:
+                            msg = "cancelado"
+                        elif r == 127:
+                            msg = "no autorizado"
+                        else:
+                            msg = "falló el helper (código %d)" % r
+                    self.last_error = msg
+                self.refresh(force=True)
+                return False
+            GLib.idle_add(done)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def reboot_async(self):
+        threading.Thread(target=lambda: subprocess.Popen(["systemctl", "reboot"]),
+                         daemon=True).start()
+
+    def on_click(self, item_id):
+        if item_id == ID_INTEL:
+            self.select("intel")
+        elif item_id == ID_RADEON:
+            self.select("radeon")
+        elif item_id == ID_APPLY:
+            if not self.applying and self.selected() != active_profile():
+                self.apply_async()
+        elif item_id == ID_AUTOSTART:
+            set_autostart(not autostart_enabled())
+            self.refresh(force=True)
+        elif item_id == ID_REBOOT:
+            self.reboot_async()
+        elif item_id == ID_QUIT:
+            GLib.timeout_add(50, lambda: (loop.quit() or False))
+
+
+def run_pkexec(argv):
+    """Run a command through pkexec and record the last error line."""
+    last = ""
+    rc = 1
+    try:
+        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, timeout=600)
+        rc = p.returncode
+        if rc != 0:
+            lines = [l.strip() for l in ((p.stderr or "") + "\n" + (p.stdout or "")).splitlines() if l.strip()]
+            if lines:
+                last = lines[-1]
+            if last.startswith("ERROR:"):
+                last = last[6:].strip()
+    except Exception as e:
+        last = str(e)
+    HELPER_LAST_ERROR[0] = last
+    return rc
+
+
+def run_helper(*args):
+    return run_pkexec(["pkexec", HELPER] + list(args))
+
+
+class DbMenu(dbus.service.Object):
+    IFACE = "com.canonical.dbusmenu"
+
+    def __init__(self, bus, path, tray):
+        super().__init__(bus, path)
+        self.tray = tray
+        self.revision = 1
+        self._last_key = None
+
+    # ---------- properties ----------
+    def props(self):
+        return {
+            "Version": dbus.UInt32(3),
+            "TextDirection": dbus.String("ltr"),
+            "Status": dbus.String("normal"),
+            "IconThemePath": dbus.Array([], signature="s"),
+        }
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
+    def Get(self, interface, name):
+        p = self.props()
+        if name in p:
+            return p[name]
+        raise dbus.exceptions.DBusException("org.freedesktop.DBus.Error.InvalidArgs", "No such property")
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        return dbus.Dictionary(self.props(), signature="sv")
+
+    @dbus.service.signal("org.freedesktop.DBus.Properties", signature="sa{sv}as")
+    def PropertiesChanged(self, interface, changed, invalidated):
+        pass
+
+    # ---------- menu model ----------
+    def item_props(self):
+        t = self.tray
+        sel = t.selected()
+        act = active_profile()
+        pending_reboot = t.reboot_pending()
+        p = {}
+        p[ID_INTEL] = {
+            "label": ("● " if sel == "intel" else "○ ") + "Intel — Radeon apagada (recomendado)",
+            "type": "standard",
+            "toggle-type": "radio",
+            "toggle-state": 1 if sel == "intel" else 0,
+            "enabled": not t.applying,
+            "visible": True,
+        }
+        p[ID_RADEON] = {
+            "label": ("● " if sel == "radeon" else "○ ") + "Radeon — habilitada",
+            "type": "standard",
+            "toggle-type": "radio",
+            "toggle-state": 1 if sel == "radeon" else 0,
+            "enabled": not t.applying,
+            "visible": True,
+        }
+        p[ID_SEP1] = {"type": "separator", "visible": True}
+        p[ID_NOW] = {
+            "label": "Radeon ahora: " + t.dgpu_status(),
+            "type": "standard",
+            "enabled": False,
+            "visible": True,
+        }
+        p[ID_BOOT] = {
+            "label": "Arranque configurado: " + ("Intel (Radeon apagada)" if act == "intel" else "Radeon habilitada"),
+            "type": "standard",
+            "enabled": False,
+            "visible": True,
+        }
+        p[ID_SEP2] = {"type": "separator", "visible": True}
+        if t.applying:
+            apply_label = "Aplicando…"
+        elif sel != act:
+            apply_label = "Aplicar cambio (requiere reiniciar)"
+        else:
+            apply_label = "Cambio aplicado"
+        p[ID_APPLY] = {
+            "label": apply_label,
+            "type": "standard",
+            "enabled": (not t.applying) and sel != act,
+            "visible": True,
+        }
+        err = t.last_error if not t.applying else ""
+        p[ID_ERROR] = {
+            "label": ("Error: " + err) if err else "",
+            "type": "standard",
+            "enabled": False,
+            "visible": bool(err),
+        }
+        p[ID_REBOOT] = {
+            "label": "Reiniciar ahora para aplicar",
+            "type": "standard",
+            "enabled": not t.applying,
+            "visible": pending_reboot,
+        }
+        p[ID_SEP3] = {"type": "separator", "visible": pending_reboot}
+        auto = autostart_enabled()
+        p[ID_AUTOSTART] = {
+            "label": ("\u2713 " if auto else "    ") + "Iniciar con el sistema",
+            "type": "standard",
+            "toggle-type": "checkbox",
+            "toggle-state": 1 if auto else 0,
+            "enabled": True,
+            "visible": True,
+        }
+        p[ID_SEP4] = {"type": "separator", "visible": True}
+        p[ID_QUIT] = {
+            "label": "Salir",
+            "type": "standard",
+            "enabled": True,
+            "visible": True,
+        }
+        return p
+
+    def layout(self):
+        p = self.item_props()
+
+        def node(i):
+            d = {k: to_variant(v) for k, v in p[i].items()}
+            return dbus.Struct((dbus.Int32(i), dbus.Dictionary(d, signature="sv"),
+                                dbus.Array([], signature="v")), signature="ia{sv}av")
+
+        ids = [ID_INTEL, ID_RADEON, ID_SEP1, ID_NOW, ID_BOOT, ID_SEP2, ID_APPLY]
+        if p[ID_ERROR]["visible"]:
+            ids.append(ID_ERROR)
+        if p[ID_REBOOT]["visible"]:
+            ids += [ID_REBOOT, ID_SEP3]
+        ids += [ID_AUTOSTART, ID_SEP4, ID_QUIT]
+        kids = [node(i) for i in ids]
+        return dbus.Struct((dbus.Int32(0), dbus.Dictionary({}, signature="sv"),
+                            dbus.Array(kids, signature="v")), signature="ia{sv}av")
+
+    def refresh_if_changed(self, force=False):
+        p = self.item_props()
+        key = json.dumps(p, sort_keys=True, ensure_ascii=False)
+        if force or key != self._last_key:
+            self._last_key = key
+            self.revision += 1
+            self.LayoutUpdated(dbus.UInt32(self.revision), dbus.Int32(0))
+
+    # ---------- DBusMenu methods ----------
+    @dbus.service.method(IFACE, in_signature="iias", out_signature="u(ia{sv}av)")
+    def GetLayout(self, parentId, recursionDepth, propertyNames):
+        return dbus.UInt32(self.revision), self.layout()
+
+    @dbus.service.method(IFACE, in_signature="aias", out_signature="a(ia{sv})")
+    def GetGroupProperties(self, ids, propertyNames):
+        p = self.item_props()
+        out = []
+        for i in ids:
+            i = int(i)
+            if i in p:
+                d = {k: to_variant(v) for k, v in p[i].items()}
+                out.append(dbus.Struct((dbus.Int32(i), dbus.Dictionary(d, signature="sv")),
+                                       signature="ia{sv}"))
+        return dbus.Array(out, signature="(ia{sv})")
+
+    @dbus.service.method(IFACE, in_signature="is", out_signature="v")
+    def GetProperty(self, id, name):
+        p = self.item_props()
+        return to_variant(p.get(int(id), {}).get(name, ""))
+
+    @dbus.service.method(IFACE, in_signature="isvu", out_signature="")
+    def Event(self, id, eventId, data, timestamp):
+        if eventId == "clicked":
+            self.tray.on_click(int(id))
+
+    @dbus.service.method(IFACE, in_signature="a(isvu)", out_signature="ai")
+    def EventGroup(self, events):
+        errs = []
+        for ev in events:
+            try:
+                if ev[1] == "clicked":
+                    self.tray.on_click(int(ev[0]))
+            except Exception:
+                errs.append(dbus.Int32(int(ev[0])))
+        return dbus.Array(errs, signature="i")
+
+    @dbus.service.method(IFACE, in_signature="i", out_signature="b")
+    def AboutToShow(self, id):
+        return dbus.Boolean(False)
+
+    @dbus.service.method(IFACE, in_signature="ai", out_signature="abai")
+    def AboutToShowGroup(self, ids):
+        return dbus.Boolean(False), dbus.Array([], signature="i")
+
+    @dbus.service.signal(IFACE, signature="a(ia{sv})a(ias)")
+    def ItemsPropertiesUpdated(self, updated, removed):
+        pass
+
+    @dbus.service.signal(IFACE, signature="ui")
+    def LayoutUpdated(self, revision, parent):
+        pass
+
+    @dbus.service.signal(IFACE, signature="iu")
+    def ItemActivationRequested(self, id, timestamp):
+        pass
+
+
+loop = None
+menu = None
+tray = None
+
+
+def main():
+    global loop, menu, tray
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    try:
+        instance = dbus.service.BusName(INSTANCE_NAME, bus, do_not_queue=True)
+    except dbus.exceptions.NameExistsException:
+        return 0  # already running
+
+    pid = os.getpid()
+    wellknown = "org.kde.StatusNotifierItem-%d-1" % pid
+    bus_name = dbus.service.BusName(wellknown, bus)
+    icons_changed = ensure_icons()
+    tray = GpuSwitcher(bus, "/StatusNotifierItem")
+    menu = DbMenu(bus, "/Menu", tray)
+    tray.refresh(force=True)
+    if icons_changed:
+        tray.NewIcon()
+
+    watcher = bus.get_object("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher")
+    err = None
+    for _ in range(30):
+        try:
+            watcher.RegisterStatusNotifierItem(wellknown, dbus_interface="org.kde.StatusNotifierWatcher")
+            err = None
+            break
+        except Exception as e:
+            err = e
+            time.sleep(0.5)
+    if err is not None:
+        print("register failed:", err, file=sys.stderr)
+        return 1
+
+    GLib.timeout_add_seconds(2, lambda: (tray.refresh(), True)[1])
+    loop = GLib.MainLoop()
+    loop.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
