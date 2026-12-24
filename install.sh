@@ -23,27 +23,27 @@ USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
 USER_GROUP="$(id -gn "$USER_NAME")"
 APP_DIR="$USER_HOME/.local/share/gpu-switcher"
 
-# Si el repo se clonó en otra ruta, copiar la app a ~/.local/share/gpu-switcher.
+# Si el repo se clonó en otra ruta, copiar todo el árbol de la app a
+# ~/.local/share/gpu-switcher (sin .git ni cachés de Python).
 if [ "$(realpath "$SRC_DIR")" != "$(realpath -m "$APP_DIR")" ]; then
   echo "Copiando la app a $APP_DIR..."
   install -d -m 0755 -o "$USER_NAME" -g "$USER_GROUP" "$APP_DIR" || { echo "ERROR: no se pudo crear $APP_DIR" >&2; exit 1; }
-  for item in gpu_switcher_tray.py gpu-switcher-helper gpu-switcher-dgpu-off gpu-switcher-dgpu-poweroff.service install.sh make_icons.py icons README.md; do
-    [ -e "$SRC_DIR/$item" ] || continue
-    if [ -d "$SRC_DIR/$item" ]; then
-      install -d -m 0755 -o "$USER_NAME" -g "$USER_GROUP" "$APP_DIR/$item" || exit 1
-      cp -a "$SRC_DIR/$item/." "$APP_DIR/$item/" || exit 1
-    else
-      cp -a "$SRC_DIR/$item" "$APP_DIR/$item" || exit 1
-    fi
-  done
+  if ! tar -C "$SRC_DIR" \
+      --exclude='./.git' --exclude='__pycache__' --exclude='*.pyc' \
+      --exclude='*.tmp' --exclude='*.log' -cf - . | tar -C "$APP_DIR" -xf -; then
+    echo "ERROR: no se pudo copiar la app a $APP_DIR" >&2
+    exit 1
+  fi
   chown -R "$USER_NAME:$USER_GROUP" "$APP_DIR" || exit 1
 fi
 
 echo "Instalando componentes del sistema..."
-install -d -m 0755 /usr/local/libexec /etc/gpu-switcher /etc/polkit-1/rules.d || { echo "ERROR: no se pudieron crear los directorios del sistema" >&2; exit 1; }
+install -d -m 0755 /usr/local/libexec /etc/gpu-switcher /etc/polkit-1/rules.d /etc/logrotate.d || { echo "ERROR: no se pudieron crear los directorios del sistema" >&2; exit 1; }
 install -m 0755 "$SRC_DIR/gpu-switcher-helper" /usr/local/libexec/gpu-switcher-helper || { echo "ERROR: no se pudo instalar el helper" >&2; exit 1; }
 install -m 0755 "$SRC_DIR/gpu-switcher-dgpu-off" /usr/local/libexec/gpu-switcher-dgpu-off || { echo "ERROR: no se pudo instalar el apagado de dGPU" >&2; exit 1; }
 install -m 0644 "$SRC_DIR/gpu-switcher-dgpu-poweroff.service" /etc/systemd/system/gpu-switcher-dgpu-poweroff.service || { echo "ERROR: no se pudo instalar el servicio" >&2; exit 1; }
+install -m 0644 "$SRC_DIR/gpu-switcher.logrotate" /etc/logrotate.d/gpu-switcher || { echo "ERROR: no se pudo instalar la rotación de logs" >&2; exit 1; }
+install -m 0644 "$SRC_DIR/VERSION" /etc/gpu-switcher/version || { echo "ERROR: no se pudo instalar la versión" >&2; exit 1; }
 
 cat > /etc/polkit-1/rules.d/49-gpu-switcher.rules <<RULES
 // GPU Switcher: permitir al usuario $USER_NAME ejecutar solo el helper por pkexec sin pedir contraseña
